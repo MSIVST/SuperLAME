@@ -53,7 +53,7 @@ format support, high-quality resampling, and ID3 tagging.
 ## Usage
 
 ```
-SuperLAME-1.1.0 [options] <infile> [outfile.mp3]
+SuperLAME-1.1.1 [options] <infile> [outfile.mp3]
 
   -b n            CBR bitrate (kbps)
   --abr n         ABR (average) bitrate
@@ -70,7 +70,7 @@ SuperLAME-1.1.0 [options] <infile> [outfile.mp3]
   --version --about --features --longhelp --license
 ```
 
-Run `SuperLAME-1.1.0 --longhelp` for the full listing.
+Run `SuperLAME-1.1.1 --longhelp` for the full listing.
 
 ## Using with FFmpeg
 
@@ -139,7 +139,7 @@ See `docs/BUILDING.md` for the exact fetch/patch steps.
 
 `tests/` contains the validation harnesses:
 - `regression.ps1` — validity, ST-vs-MT equivalence, znver3-vs-SSE2 parity,
-  and `--bench` semantics (42 checks).
+  low-bitrate frame-count preservation, and `--bench` semantics (50 checks).
 - `fuzz_input.ps1` — malformed WAV/AIFF/MP3/FLAC input fuzzing.
 - `flac_conformance.ps1` — the IETF CELLAR flac-test-files corpus.
 - `odaq.ps1` — objective ST-vs-MT parity over the ODAQ reference corpus.

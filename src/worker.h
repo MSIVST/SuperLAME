@@ -86,6 +86,7 @@ public:
     bool Release() { workerMutex.unlock(); return true; }
 
     bool IsReady() const { return !process.load(); }
+    bool IsFinalResult() const { return flush.load(); }
 
     /* Block (event wait, no polling) until this worker has finished its
      * current chunk and can accept the next one. */

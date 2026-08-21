@@ -8,6 +8,7 @@ $ErrorActionPreference = "Continue"
 # Repo root holding the built exe + test corpora. Override with SUPERLAME_ROOT.
 $Root = if ($env:SUPERLAME_ROOT) { $env:SUPERLAME_ROOT } else { Split-Path -Parent $PSScriptRoot }
 $ff    = "$Root\ffmpeg.exe"
+$fp    = "$Root\ffprobe.exe"
 $fixed = "$Root\build\final\superlame-mt.exe"
 $buggy = "$Root\build\prefix-build\superlame-prefix.exe"
 $sqam  = "$Root\SQAM"
@@ -25,7 +26,7 @@ $flacs = Get-ChildItem "$sqam\*.flac" | Sort-Object Name
 Write-Host ("SQAM test: {0} tracks x {1} modes x {2} binary(ies)`n" -f $flacs.Count, $modes.Count, $bins.Count)
 
 $results = @{}
-foreach ($b in $bins) { $results[$b[0]] = @{ total=0; desync=0; cases=@() } }
+foreach ($b in $bins) { $results[$b[0]] = @{ total=0; desync=0; cases=@(); lengthMismatch=0; lengthCases=@() } }
 
 foreach ($flac in $flacs) {
     $wav = "$work\cur.wav"
@@ -49,9 +50,48 @@ foreach ($flac in $flacs) {
     Write-Host ("  done {0}" -f $flac.Name) -ForegroundColor DarkGray
 }
 
+# The no-Info-frame correction has a distinct retry path: if reservoir packing
+# rejects a frame, re-encoded packets are continuation output and must use the
+# normal overlap after the seam advances. These corpus/bitrate pairs cover both
+# retry-before-advance and retry-after-advance length behavior.
+Write-Host "`nSQAM low-bitrate retry length gate" -ForegroundColor Cyan
+$lengthCases = @(
+    @{track="10"; bitrate=48},
+    @{track="17"; bitrate=56},
+    @{track="20"; bitrate=8},
+    @{track="20"; bitrate=16},
+    @{track="28"; bitrate=56},
+    @{track="43"; bitrate=16},
+    @{track="53"; bitrate=32},
+    @{track="53"; bitrate=48}
+)
+foreach ($c in $lengthCases) {
+    $source = "$sqam\$($c.track).flac"
+    foreach ($b in $bins) {
+        $bname = $b[0]; $bexe = $b[1]
+        $st = "$work\length_st.mp3"; $mt = "$work\length_mt.mp3"
+        & $bexe --quiet -b $c.bitrate -t 1  $source $st 2>$null | Out-Null
+        $stExit = $LASTEXITCODE
+        $mtErr = & $bexe --quiet -b $c.bitrate -t 16 $source $mt 2>&1
+        $mtExit = $LASTEXITCODE
+        $stFrames = if (($stExit -eq 0) -and (Test-Path $st)) { [int](& $fp -v error -count_frames -select_streams a:0 -show_entries stream=nb_read_frames -of csv=p=0 $st) } else { 0 }
+        $mtFrames = if (($mtExit -eq 0) -and (Test-Path $mt)) { [int](& $fp -v error -count_frames -select_streams a:0 -show_entries stream=nb_read_frames -of csv=p=0 $mt) } else { 0 }
+        $ok = ($stFrames -gt 0) -and ($mtFrames -eq $stFrames) -and ("$mtErr" -notmatch "re-encoding single-threaded")
+        if (-not $ok) {
+            $results[$bname].lengthMismatch++
+            $results[$bname].lengthCases += "SQAM $($c.track) CBR$($c.bitrate): ST=$stFrames MT=$mtFrames"
+        }
+        Write-Host ("  [{0}] SQAM {1} CBR{2}: ST={3} MT={4} {5}" -f $bname,$c.track,$c.bitrate,$stFrames,$mtFrames,$(if($ok){"PASS"}else{"FAIL"})) -ForegroundColor $(if($ok){"DarkGray"}else{"Red"})
+    }
+}
+
 Write-Host "`n===== SQAM RESULTS ====="
 foreach ($b in $bins) {
     $r = $results[$b[0]]
     Write-Host ("{0,-6}: {1} encodes, {2} desyncs" -f $b[0], $r.total, $r.desync) -ForegroundColor $(if($r.desync -eq 0){"Green"}else{"Yellow"})
     if ($r.desync -gt 0) { $r.cases | ForEach-Object { Write-Host "    $_" } }
+    Write-Host ("        low-bitrate length mismatches: {0}" -f $r.lengthMismatch) -ForegroundColor $(if($r.lengthMismatch -eq 0){"Green"}else{"Red"})
+    if ($r.lengthMismatch -gt 0) { $r.lengthCases | ForEach-Object { Write-Host "    $_" } }
 }
+
+if ($which -eq "fixed") { exit $results["fixed"].lengthMismatch }

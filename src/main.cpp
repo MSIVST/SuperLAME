@@ -409,6 +409,7 @@ class SuperEncoder {
     EncoderConfig             config;
     MemDriver                *driver;
     std::vector<SuperWorker*> workers;
+    std::vector<bool>         workerResultsSeen;
     SuperRepacker            *repacker = nullptr;
 
     int   frameSize    = 0;
@@ -421,8 +422,8 @@ class SuperEncoder {
     std::vector<unsigned char> samplesBuffer; // raw interleaved samples
 
     int  ProcessPackets(const std::vector<unsigned char> &data, const std::vector<int> &chunkSizes,
-                        bool first, int &processed, bool &complete);
-    int  ProcessResults(SuperWorker *worker, bool first);
+                        bool first, int skipFrames, int &processed, bool &complete);
+    int  ProcessResults(SuperWorker *worker, int workerIndex, bool first);
     int  EncodeFrames(bool flush);
 
 public:
@@ -457,6 +458,7 @@ SuperEncoder::SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThre
     else                 overlap = 4 * 1152 / frameSize;
 
     for (int i = 0; i < numThreads; i++) workers.push_back(new SuperWorker(config, overlap));
+    workerResultsSeen.resize(workers.size(), false);
     for (auto *w : workers) w->Start();
 
     repacker = new SuperRepacker(driver);
@@ -494,11 +496,12 @@ int SuperEncoder::EncodeFrames(bool flush) {
      * encoder emits its final frames cleanly. */
     if (framesToProcess <= 0 || (flush && framesToProcess < overlap)) {
         if (flush) {
-            SuperWorker *w0 = workers[nextWorker % workers.size()];
+            int workerIndex = nextWorker % workers.size();
+            SuperWorker *w0 = workers[workerIndex];
             w0->WaitUntilReady();
             w0->Lock();
             if (w0->GetPacketSizes().size() != 0)
-                dataLength += ProcessResults(w0, nextWorker == (int) workers.size());
+                dataLength += ProcessResults(w0, workerIndex, nextWorker == (int) workers.size());
             w0->Encode(samplesBuffer.data(), 0, bufSamples, true);
             w0->Release();
             nextWorker++;
@@ -509,13 +512,14 @@ int SuperEncoder::EncodeFrames(bool flush) {
         }
     } else
     while (bufSamples - framesProcessed * samplesPerFrame >= samplesPerFrame * framesToProcess) {
-        SuperWorker *workerToUse = workers[nextWorker % workers.size()];
+        int workerIndex = nextWorker % workers.size();
+        SuperWorker *workerToUse = workers[workerIndex];
 
         workerToUse->WaitUntilReady();
 
         workerToUse->Lock();
         if (workerToUse->GetPacketSizes().size() != 0)
-            dataLength += ProcessResults(workerToUse, nextWorker == (int) workers.size());
+            dataLength += ProcessResults(workerToUse, workerIndex, nextWorker == (int) workers.size());
 
         workerToUse->Encode(samplesBuffer.data(), framesProcessed * samplesPerFrame,
                             flush ? bufSamples : samplesPerFrame * framesToProcess, flush);
@@ -536,11 +540,12 @@ int SuperEncoder::EncodeFrames(bool flush) {
 
     /* Drain remaining workers. */
     for (int i = 0; i < (int) workers.size(); i++) {
-        SuperWorker *workerToUse = workers[nextWorker % workers.size()];
+        int workerIndex = nextWorker % workers.size();
+        SuperWorker *workerToUse = workers[workerIndex];
         workerToUse->WaitUntilReady();
         workerToUse->Lock();
         if (workerToUse->GetPacketSizes().size() != 0)
-            dataLength += ProcessResults(workerToUse, nextWorker == (int) workers.size());
+            dataLength += ProcessResults(workerToUse, workerIndex, nextWorker == (int) workers.size());
         workerToUse->Release();
         nextWorker++;
     }
@@ -549,26 +554,56 @@ int SuperEncoder::EncodeFrames(bool flush) {
     return dataLength;
 }
 
-int SuperEncoder::ProcessResults(SuperWorker *worker, bool first) {
+int SuperEncoder::ProcessResults(SuperWorker *worker, int workerIndex, bool first) {
     int  processed = 0;
     bool complete  = false;
 
-    if (workers.size() == 1)
-        return ProcessPackets(worker->GetPackets(), worker->GetPacketSizes(), first, processed, complete);
+    if (workers.size() == 1) {
+        int dataLength = ProcessPackets(worker->GetPackets(), worker->GetPacketSizes(), first, 0,
+                                        processed, complete);
+        workerResultsSeen[workerIndex] = true;
+        return dataLength;
+    }
+
+    /* Every worker normally starts with a dummy Info frame, which is included
+     * in the overlap skipped at its first seam. At small MPEG-2/2.5 CBR frame
+     * sizes the tag does not fit and LAME omits it; skipping the full overlap
+     * then drops one real audio frame per additional worker. Query the actual
+     * worker tag instead of duplicating LAME's frame-size rules. */
+    bool firstResultWithoutInfo = false;
+    if (!first && !workerResultsSeen[workerIndex]) {
+        std::vector<unsigned char> tag;
+        worker->GetInfoTag(tag);
+        firstResultWithoutInfo = tag.empty();
+    }
 
     int dataLength = 0;
+    /* The no-Info correction remains valid across a zero-progress retry only
+     * for a final-flush result. A no-gap retry is continuation output even
+     * when the rejected result wrote none; any progress also ends the seam. */
+    bool advanced = false;
+    bool retry = false;
     for (int round = 0; !complete; round++) {
-        dataLength += ProcessPackets(worker->GetPackets(), worker->GetPacketSizes(), first, processed, complete);
+        bool missingInfoSlot = firstResultWithoutInfo &&
+                               (!retry || (!advanced && worker->IsFinalResult()));
+        int skipFrames = std::max(0, overlap - (missingInfoSlot ? 1 : 0));
+        dataLength += ProcessPackets(worker->GetPackets(), worker->GetPacketSizes(), first, skipFrames,
+                                     processed, complete);
 
         if (round & 4 && overlap > 0) { round = 0; overlap--; processed++; }
-        if (!complete) worker->ReEncode(processed, round);
+        if (processed > 0) advanced = true;
+        if (!complete) {
+            retry = true;
+            worker->ReEncode(processed, round);
+        }
     }
+    workerResultsSeen[workerIndex] = true;
     overlap = 4 * 1152 / frameSize;
     return dataLength;
 }
 
 int SuperEncoder::ProcessPackets(const std::vector<unsigned char> &data, const std::vector<int> &chunkSizes,
-                                 bool first, int &processed, bool &complete) {
+                                 bool first, int skipFrames, int &processed, bool &complete) {
     if (workers.size() == 1) return driver->WriteData(data.data(), (int) data.size());
 
     std::vector<unsigned char> packets;
@@ -576,13 +611,13 @@ int SuperEncoder::ProcessPackets(const std::vector<unsigned char> &data, const s
     repacker->UnpackFrames(data, packets, packetSizes);
 
     int offset = 0, dataLength = 0;
-    if (!first) for (int i = 0; i < overlap; i++) offset += packetSizes[i];
+    if (!first) for (int i = 0; i < skipFrames; i++) offset += packetSizes[i];
 
     processed = 0;
     complete  = false;
 
     for (int i = 0; i < (int) packetSizes.size(); i++) {
-        if (i < overlap && !first) continue;
+        if (i < skipFrames && !first) continue;
         if (packetSizes[i] == 0)   continue;
 
         if (!repacker->WriteFrame(packets.data() + offset, packetSizes[i])) return dataLength;
@@ -646,7 +681,7 @@ static int ProbeLameOutRate(const EncoderConfig &cfg, int inRate) {
 }
 
 /* --------------------------------- main -------------------------------- */
-#define SUPERLAME_VERSION   "1.1.0"
+#define SUPERLAME_VERSION   "1.1.1"
 #define SUPERLAME_LAME_VER  "3.101 beta 3 (SVN r6531)"
 #define SUPERLAME_MPG123    "1.33.6"
 

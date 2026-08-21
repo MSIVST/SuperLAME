@@ -321,7 +321,7 @@ Version lives in 3 places (bump together): `SUPERLAME_VERSION` in `main.cpp`,
 - Host: **AMD Ryzen 7 5800X3D** (Zen 3, family 0x19 model 0x21, 16 logical cores,
   **no AVX-512**) → auto-selects the `znver3` engine; that's the tested path.
 - clang **21.1.6**, target `x86_64-unknown-windows-msvc`. Windows 11.
-- Working root: `C:\.Claude_LAMEsf\` holds the fetched deps
+- The parent workspace holds the fetched deps
   (`lame-r6531/`, `mpg123-1.33.6/`, `r8brain/`, `dr_flac/`), the build tree
   (`build/`), and the repo checkout (`SuperLAME/`).
 - `build/` was cleaned to ~1.2 GB; keepers are `dispatch/` (4 engine `.a` libs),

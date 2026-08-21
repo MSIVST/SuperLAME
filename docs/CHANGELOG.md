@@ -1,5 +1,73 @@
 # Changelog
 
+## v1.1.1 — Low-bitrate multithreaded length and seam-retry fix
+
+Frontend-only correctness release; the four CPUID-dispatched encoder engine
+libraries are unchanged.
+
+### 1. Low-CBR multithreaded encodes could lose audio frames
+
+**Symptom:** Some content encoded at CBR 8, 16, 32, 48 or 56 kbps produced a
+multithreaded MP3 whose coded-frame count differed from the single-thread
+output. Depending on the source and thread count, the result could be one or
+more MPEG-2/2.5 frames short. Lossless input exposed the problem most visibly,
+but the fault was in the parallel seam accounting rather than input decoding.
+
+**Cause:** Every encoder worker normally begins with a dummy Xing/Info frame,
+which is included in the overlap discarded when worker output is joined. At
+small MPEG-2/2.5 CBR frame sizes, the Info tag does not fit and is omitted. The
+old code still discarded the full overlap, consuming one real audio frame at
+each affected worker's first seam.
+
+**Fix:** SuperLAME now queries each worker for its actual encoder tag and
+reduces the first-seam skip only when that worker genuinely omitted the Info
+frame. The correction is tracked per worker without duplicating internal
+frame-size rules.
+
+### 2. Reservoir retries now preserve the corrected seam length
+
+Content that exercises the MP3 bit reservoir can make the repacker reject a
+frame and request a local re-encode. The no-Info correction cannot be applied
+uniformly to those retries:
+
+- a normal no-gap retry is continuation output, even if the rejected attempt
+  wrote no frames;
+- a final-flush retry with no accepted frames still begins at the original
+  no-Info seam;
+- after the repacker accepts any real frame, subsequent retry output is
+  continuation output and uses the normal overlap.
+
+SuperLAME now distinguishes those states using the worker's existing
+final-result flag and repacker progress. This removes both extra-frame and
+missing-frame edge cases without output truncation, expected-frame budgets or
+changes to the encoder engines.
+
+Single-thread encoding is unaffected.
+
+### 3. Regression coverage
+
+The standard regression suite now compares exact single-thread and
+multithread coded-frame counts at CBR 8, 16, 24, 32, 40, 48, 56 and 64 kbps.
+The extended corpus gate also contains eight real-world cases covering
+no-gap/final-flush and pre/post-progress reservoir retries.
+
+Release validation:
+
+- Regression suite: 50/50 passed
+- Standard codec-stress gate: 350 encodes, 0 desyncs
+- Focused retry gate: 8/8 exact ST/MT frame counts
+- Wide low-mode gate: 910 cases, 1,820 encodes and 910 MT decodes;
+  0 failures, fallbacks, rate mismatches, frame mismatches or decode errors
+- Objective audio gate: 132 encodes; worst ST-vs-MT difference -59.192 dB;
+  0 lossless/uncompressed input mismatches
+- Full-length album control: exact ST/MT rate and frame count in all 9 tested
+  CBR/ABR/VBR modes
+- Long lossless-file control: exact at CBR 8/16/32/48/56 with
+  1/2/8/16 threads
+- Input fuzzer: 920 cases, 0 crashes
+- Lossless-format conformance: 0 crashes; two documented uncommon-stream
+  limitations are unchanged from v1.1.0
+
 ## v1.1.0 — 1.8–1.9x faster multithreading, --bench mode, FLAC hardening
 
 Frontend-only changes; the four engine libraries are untouched. Output is

@@ -52,6 +52,7 @@ function DecodeErrors($mp3) {
     return ($e | Where-Object { $_ -ne "" }).Count
 }
 function Dur($mp3) { return [double](& $fp -hide_banner -loglevel error -show_entries format=duration -of csv=p=0 $mp3 2>$null) }
+function FrameCount($mp3) { return [int](& $fp -hide_banner -loglevel error -count_frames -select_streams a:0 -show_entries stream=nb_read_frames -of csv=p=0 $mp3 2>$null) }
 
 # --- Test matrix: modes x settings ---
 $modes = @(
@@ -158,6 +159,24 @@ $om = "$work\rate_mono96.mp3"; $os = "$work\rate_stereo96.mp3"
 & $exe --quiet -t 8 -b 96 $wavs["complex"] $os 2>$null | Out-Null
 Check "mono   CBR96 keeps 44100 Hz (got $(OutRate $om))"        ((OutRate $om) -eq 44100)
 Check "stereo CBR96 downsamples to 32000 Hz (got $(OutRate $os))" ((OutRate $os) -eq 32000)
+
+Write-Host "`n=== H2) Low-bitrate MT length matches single-thread ===" -ForegroundColor Cyan
+# Small MPEG-2/2.5 frames can omit LAME's initial Info tag. The MT seam must not
+# consume a real audio frame when that per-worker tag frame is absent. Compare
+# exact coded-frame counts: duration tolerances are too loose to catch one frame.
+# Affected: 8/16/32/48/56. Controls where the Info tag fits: 24/40/64.
+foreach ($bitrate in @(8,16,24,32,40,48,56,64)) {
+    $st = "$work\len_CBR${bitrate}_st.mp3"
+    $mt = "$work\len_CBR${bitrate}_mt.mp3"
+    & $exe --quiet -t 1 -b $bitrate $wavs["complex"] $st 2>$null | Out-Null
+    $stExit = $LASTEXITCODE
+    & $exe --quiet -t 8 -b $bitrate $wavs["complex"] $mt 2>$null | Out-Null
+    $mtExit = $LASTEXITCODE
+    $stFrames = if (Test-Path $st) { FrameCount $st } else { 0 }
+    $mtFrames = if (Test-Path $mt) { FrameCount $mt } else { 0 }
+    $ok = ($stExit -eq 0) -and ($mtExit -eq 0) -and ($stFrames -gt 0) -and ($mtFrames -eq $stFrames)
+    Check "CBR$bitrate`: MT frame count matches ST (ST=$stFrames, MT=$mtFrames)" $ok
+}
 
 Write-Host "`n=== I) --bench mode (null sink, dual clocks, repeat aggregate) ===" -ForegroundColor Cyan
 # Guardrail under test: every bench line must carry BOTH labeled clocks

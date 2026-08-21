@@ -6,7 +6,8 @@
 # r8brain/, and build/). Override by exporting ROOT. The frontend source dir is
 # $MT (defaults to $ROOT/superlame-mt).
 set -u
-ROOT="${ROOT:-/c/.Claude_LAMEsf}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 MT="${MT:-$ROOT/superlame-mt}"
 LAMEINC="$ROOT/lame-r6531/include"
 MPG123LIB="$ROOT/build/mpg123-cmake/src/libmpg123/mpg123.lib"
@@ -52,7 +53,7 @@ else
   echo "  [res] llvm-rc not found; building without icon"
 fi
 
-EXENAME="SuperLAME-1.1.0.exe"
+EXENAME="SuperLAME-1.1.1.exe"
 echo "=== Linking $EXENAME (both engines) ==="
 SYSLIBS="-lshlwapi -lshell32 -Xlinker /nodefaultlib:libucrt.lib -Xlinker /nodefaultlib:libcmt.lib"
 clang++ $CXXFLAGS "$OUT"/mp3frame.o "$OUT"/repacker.o "$OUT"/worker.o "$OUT"/main.o "$OUT"/lame_dispatch.o "$OUT"/dr_flac_impl.o $RESOBJ \

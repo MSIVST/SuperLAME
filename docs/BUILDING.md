@@ -35,7 +35,7 @@ bash build/build_final.sh      # compiles the frontend (+ dr_flac) and links ONE
                                # binary with all four engines, mpg123, r8brain,
                                # and (if llvm-rc present) the icon resource
 ```
-Output: `build/final/SuperLAME-1.0.exe` (a `superlame-mt.exe` copy is also
+Output: `build/final/SuperLAME-1.1.1.exe` (a `superlame-mt.exe` copy is also
 written for the test scripts).
 
 The four engines are selected at runtime by CPUID (see `src/lame_dispatch.cpp`).
@@ -51,7 +51,7 @@ crashing.
 - Extra system libs: `-lshlwapi -lshell32` (mpg123 path APIs, CommandLineToArgvW).
 
 ## Tests
-- `tests/regression.ps1` — 28-case validity / ST-vs-MT / engine-parity suite.
+- `tests/regression.ps1` — 50-check validity / ST-vs-MT / engine-parity suite.
 - `tests/fuzz_input.ps1` — malformed WAV/AIFF/MP3/FLAC input fuzzing.
 - `tests/flac_conformance.ps1` — IETF CELLAR flac-test-files corpus.
 - `tests/odaq.ps1` — objective ST-vs-MT parity over the ODAQ reference corpus.
