@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.1.2 — Encoder settings, output protection, and MP3 decoding
+
+- Accept fractional VBR qualities from 0 to 9.999 in both forms, such as
+  `-V3.3` and `-V 3.3`. In automatic sample-rate mode, workers use the VBR
+  quality and low-pass filter selected by LAME for the original input.
+- Reject malformed numeric options, unsupported sample rates, invalid stereo
+  modes, extra filenames, and explicit bitrates unavailable at the output rate.
+- Compare the open output file with the audio and cover inputs before
+  truncating it. This protects aliases and hard links during encoding,
+  decoding, and benchmarks that write an output file.
+- Retry with fewer MP3 workers when automatic thread startup fails. An explicit
+  thread count reports the startup error.
+- Include the selected channel mode in the output-rate calculation. Keep the
+  multithreaded frame count consistent with single-thread encoding when a
+  short MPEG-2 or MPEG-2.5 frame cannot hold the initial Info tag.
+- Count the coded audio frames in benchmark output and report the MPEG
+  version and frame size used by the encoder.
+- Decode joined MP3 streams to the first segment's sample rate and channel
+  count. Honor `--id3v1-only` for explicit and embedded cover images of any size.
+
+### Release verification
+
+- All 98 command-line and audio regression checks passed.
+- All 350 SQAM encodes completed. Eight additional low-bitrate cases had
+  identical single-thread and multithread coded-frame counts.
+- The ODAQ suite completed 132 encodes across 44 reference inputs. The largest
+  measured single-thread versus multithread RMS difference was −59.192 dB.
+- The parser accepted all 10,000 thousandth-step VBR settings in both argument
+  forms. Across nine sample rates, 77 single-thread MP3s matched native LAME
+  byte for byte. In the 49 cases requiring resampling, the output sample
+  rate and low-pass setting matched LAME. Four-thread output matched those
+  two settings in all 126 cases.
+- The foobar2000 pipe and temporary-file parameters were tested by invoking
+  the executable directly. The reported exit code 516 was not reproduced.
+
 ## v1.1.1 — Low-bitrate multithreaded length and seam-retry fix
 
 Frontend-only correctness release; the four CPUID-dispatched encoder engine

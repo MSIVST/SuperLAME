@@ -1,6 +1,6 @@
 # superlame-mt vs stock LAME — comparison report
 
-**Test corpus:** 4 full albums in `ALBUMS_WAV` (16-bit / 44.1 kHz stereo, ~3.3 h total).
+**Test corpus:** 4 full albums (16-bit / 44.1 kHz stereo, ~3.3 h total).
 **Host:** AMD Ryzen 7 5800X3D (8C / 16T, Zen 3).
 **Date:** 2026-06-29.
 
@@ -16,14 +16,14 @@ isolates exactly what SuperFast adds — **speed at equal quality** — with not
 
 | Album | Setting | Audio | superlame-mt | stock LAME | Speedup | Size Δ | decode errs (mt / lame) | audio diff vs LAME |
 |---|---|---|---|---|---|---|---|---|
-| American Head Charge — The Feeding | VBR -V2 | 41:46 | 3.48 s (720× rt) | 21.08 s (119× rt) | **6.05×** | −0.01% | 0 / 0 | −73.8 dB |
-| American Head Charge — The Feeding | CBR 320 | 41:46 | 11.86 s (211× rt) | 23.97 s (105× rt) | **2.02×** | −0.09% | 0 / 0 | −45.6 dB |
-| Elliot Goldenthal — Aliens 3 | VBR -V2 | 50:04 | 4.19 s (718× rt) | 24.46 s (123× rt) | **5.84×** | −0.19% | 0 / 0 | −87.2 dB |
-| Elliot Goldenthal — Aliens 3 | CBR 320 | 50:04 | 6.58 s (457× rt) | 30.25 s (99× rt) | **4.60×** | −0.09% | 0 / 0 | −68.6 dB |
-| Godspeed You Black Emperor! — f#a#∞ | VBR -V2 | 63:29 | 4.56 s (836× rt) | 28.13 s (135× rt) | **6.17×** | −0.12% | 0 / 0 ✓ | (now clean — see §3) |
-| Godspeed You Black Emperor! — f#a#∞ | CBR 320 | 63:29 | 7.53 s (506× rt) | 35.59 s (107× rt) | **4.73×** | −0.09% | 0 / 0 | −63.8 dB |
-| Static-X — Wisconsin Death Trip | VBR -V2 | 43:56 | 3.67 s (719× rt) | 21.71 s (121× rt) | **5.92×** | −0.02% | 0 / 0 | −79.4 dB |
-| Static-X — Wisconsin Death Trip | CBR 320 | 43:56 | 17.19 s (153× rt) | 25.60 s (103× rt) | **1.49×** | −0.09% | 0 / 0 | −48.3 dB |
+| Input A | VBR -V2 | 41:46 | 3.48 s (720× rt) | 21.08 s (119× rt) | **6.05×** | −0.01% | 0 / 0 | −73.8 dB |
+| Input A | CBR 320 | 41:46 | 11.86 s (211× rt) | 23.97 s (105× rt) | **2.02×** | −0.09% | 0 / 0 | −45.6 dB |
+| Input B | VBR -V2 | 50:04 | 4.19 s (718× rt) | 24.46 s (123× rt) | **5.84×** | −0.19% | 0 / 0 | −87.2 dB |
+| Input B | CBR 320 | 50:04 | 6.58 s (457× rt) | 30.25 s (99× rt) | **4.60×** | −0.09% | 0 / 0 | −68.6 dB |
+| Input C | VBR -V2 | 63:29 | 4.56 s (836× rt) | 28.13 s (135× rt) | **6.17×** | −0.12% | 0 / 0 ✓ | (now clean — see §3) |
+| Input C | CBR 320 | 63:29 | 7.53 s (506× rt) | 35.59 s (107× rt) | **4.73×** | −0.09% | 0 / 0 | −63.8 dB |
+| Input D | VBR -V2 | 43:56 | 3.67 s (719× rt) | 21.71 s (121× rt) | **5.92×** | −0.02% | 0 / 0 | −79.4 dB |
+| Input D | CBR 320 | 43:56 | 17.19 s (153× rt) | 25.60 s (103× rt) | **1.49×** | −0.09% | 0 / 0 | −48.3 dB |
 
 *"rt" = realtime factor (audio seconds encoded per wall-clock second). "audio diff" = RMS of the
 sample-by-sample difference between the two decoded outputs; the music sits around −8 to −12 dB,
@@ -42,8 +42,8 @@ realtime). This is the SuperFast multithreading scaling close to the core count.
 **CBR is slower than VBR** in the multithreaded path (1.5×–4.7×). This is expected and inherent:
 CBR forces every frame to a fixed size, so the bit-reservoir repacker does far more work
 reconciling chunk boundaries (more re-encode retries). VBR frames size themselves naturally and
-stitch together cheaply. **For the biggest speedup, use VBR.** The two slowest CBR cases (Static-X
-1.49×, AHC 2.02×) are dense, loud, transient-heavy metal — the hardest content for reservoir packing.
+stitch together cheaply. **For the biggest speedup, use VBR.** The two slowest CBR cases (Input D
+1.49×, Input A 2.02×) are dense, loud, transient-heavy metal — the hardest content for reservoir packing.
 
 ### 2. Quality — equivalent
 
@@ -53,9 +53,9 @@ below the music itself. Inaudible; this is the expected sub-frame reservoir-reco
 parallel encoding, **not** quality loss. (Single-threaded superlame-mt output is bit-identical to
 stock LAME, verified separately.)
 
-### 3. ⚠ One real defect — Godspeed You! Black Emperor, VBR, high thread count
+### 3. ⚠ One real defect — Input C, VBR, high thread count
 
-The GYBE VBR -V2 row shows **2 malformed frames** (ffmpeg: "Header missing") and a correspondingly
+The Input C VBR -V2 row shows **2 malformed frames** (ffmpeg: "Header missing") and a correspondingly
 inflated −24.8 dB difference. To be clear: that −24.8 dB is **not** a 24 dB quality drop — the 2 bad
 frames desync the decoder against the reference, which is what raises the number.
 
@@ -65,12 +65,12 @@ Investigated and characterized:
   thread count ≥ 4.
 - **Multithread-only:** clean at `-t1` (repacker bypassed) and `-t2`; appears at `-t4` and above.
 - **Content-specific:** the other 3 albums are perfectly clean at full `-t0`. Stock LAME on the same
-  GYBE file is clean. GYBE's *f#a#∞* has extreme silence→loud dynamics — the worst case for the bit
+  Input C file is clean. Input C's *f#a#∞* has extreme silence→loud dynamics — the worst case for the bit
   reservoir.
-- **VBR-only here:** GYBE at **CBR 320 is clean** (0 errors).
+- **VBR-only here:** Input C at **CBR 320 is clean** (0 errors).
 
 **Root cause (found and FIXED at source).** The bug was a 72-byte main-data desync in the repacker's
-`IncreaseReservoir`, triggered when a frame's main data is larger than one frame (GYBE's last good
+`IncreaseReservoir`, triggered when a frame's main data is larger than one frame (Input C's last good
 frame carried 1292 bytes of main data in a 1044-byte frame). The port was based on the 2018
 `superfast-1.0-pre3` snapshot — which **predates five years of bug fixes** that fre:ac/BoCA applied
 afterward. Diffing against the current BoCA source (`enzo1982/BoCA`) revealed the relevant commits:
@@ -86,7 +86,7 @@ afterward. Diffing against the current BoCA source (`enzo1982/BoCA`) revealed th
 
 These were ported in. Verified:
 
-- **GYBE -V2 -t0 now encodes clean directly in multithreaded mode** (`145801 frames, 0 decode
+- **Input C -V2 -t0 now encodes clean directly in multithreaded mode** (`145801 frames, 0 decode
   errors`) at **full speed (~5 s)** — no fallback needed.
 - All 4 albums × VBR/CBR at `-t0`: every one `direct` and clean.
 - Full 28-test regression passes; ST and MT output are now bit-identical on the complex signal.
@@ -96,10 +96,10 @@ was reverted to produce a known-buggy binary, then both binaries were run agains
 
 - **The EBU SQAM corpus** — 70 standard codec-stress reference tracks (transients, solo instruments,
   extreme dynamics), × 5 modes = 350 encodes each. The buggy binary desynced on **track 41 at CBR
-  128** — a *second, independent* reproducer, in a *different* mode than GYBE. The fixed binary
+  128** — a *second, independent* reproducer, in a *different* mode than Input C. The fixed binary
   processed all 350 cleanly (0 desyncs). Confirmed directly: track 41 / CBR 128 on the fixed binary
   scans clean (2529 frames, 0 decode errors).
-- **GYBE** — the buggy binary desyncs, the fixed binary is clean.
+- **Input C** — the buggy binary desyncs, the fixed binary is clean.
 
 So the fix is confirmed against two independent real-world triggers across both VBR and CBR, and the
 combined reference corpus (4 albums + 70 SQAM tracks × 5 modes) shows **0 desyncs on the fixed
@@ -111,7 +111,7 @@ as a defensive safety net, but no longer triggers on any tested input.
 
 ### 4. A separate bug found and fixed during this test
 
-The first comparison run had GYBE "encoding" in 14 ms — because the `∞` in the filename was mangled
+The first comparison run had Input C "encoding" in 14 ms — because the `∞` in the filename was mangled
 by Windows' ANSI argument handling, so the file never opened. Fixed (UTF-16 command line +
 `_wfopen`); the `∞` filename now encodes correctly. The numbers above are from the fixed build.
 
@@ -121,6 +121,6 @@ by Windows' ANSI argument handling, so the file never opened. Fixed (UTF-16 comm
 
 For ordinary material, superlame-mt delivers **stock-LAME quality at ~6× the speed** in VBR (the
 recommended mode), with output sizes within 0.2% and inaudible differences. CBR works but with a
-smaller speedup. The repacker edge case found on GYBE was traced to missing post-2018 fre:ac fixes
+smaller speedup. The repacker edge case found on Input C was traced to missing post-2018 fre:ac fixes
 and **fixed at the source** — every album now encodes clean and at full multithreaded speed, with a
 self-healing fallback retained purely as a belt-and-braces safety net.

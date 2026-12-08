@@ -20,10 +20,10 @@ SOURCES="VbrTag bitstream encoder fft gain_analysis id3tag lame newmdct presets 
 build_engine () {
   local name="$1" march="$2" extra="$3" prefix="$4"
   local OUT="$D/$name"; mkdir -p "$OUT/obj"
-  cat "$B/phase4-znver3/config.h" > "$OUT/config.h"
+  cp "$(dirname "${BASH_SOURCE[0]}")/lame-config.h" "$OUT/config.h" || return 1
   [ -n "$extra" ] && echo "$extra" >> "$OUT/config.h"
   local INC="-I$OUT -I$SRC -I$SRC/include -I$SRC/libmp3lame -I$SRC/mpglib -I$MPG123INC"
-  local CF="-O3 -march=$march $CRT -DHAVE_CONFIG_H -DSTDC_HEADERS -Wno-implicit-function-declaration -Wno-deprecated-non-prototype -Wno-pointer-sign $INC"
+  local CF="-O3 -march=$march $CRT -DHAVE_CONFIG_H -DSTDC_HEADERS -Wno-implicit-function-declaration -Wno-deprecated-non-prototype -Wno-pointer-sign -Wno-error=incompatible-pointer-types $INC"
   echo "  [$name] compiling @ -march=$march"
   for s in $SOURCES; do
     clang $CF -c "$SRC/libmp3lame/$s.c" -o "$OUT/obj/$s.o" 2>"$OUT/obj/$s.err" || { echo "  FAIL $name/$s"; head -5 "$OUT/obj/$s.err"; return 1; }

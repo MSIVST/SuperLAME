@@ -18,6 +18,9 @@
 #include <vector>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
+#include <charconv>
+#include <climits>
 #include <cstring>
 #include <cstdint>
 #include <cmath>
@@ -26,6 +29,8 @@
 #include <chrono>
 #include <ctime>
 #include <new>
+#include <memory>
+#include <system_error>
 
 /* --------------------- Unicode-safe path handling ---------------------- *
  * On Windows the ANSI argv (main's char**) cannot represent characters
@@ -63,11 +68,68 @@ static FILE *open_utf8(const char *path, const wchar_t *mode) {
     return _wfopen(utf8_to_w(path).c_str(), mode);
 }
 #else
+#include <sys/stat.h>
+#include <unistd.h>
 static FILE *open_utf8(const char *path, const char *mode) {
     if (path[0] == '-' && path[1] == '\0') return (mode[0] == 'r') ? stdin : stdout;
     return fopen(path, mode);
 }
 #endif
+
+/* Compare the actual files before truncating the open destination. This also
+ * covers hard links, symlinks, and stdin redirected from an ordinary file. */
+struct FileIdentity {
+    bool regular = false;
+    uint64_t device = 0, index = 0;
+
+    bool read(FILE *f) {
+#ifdef _WIN32
+        HANDLE h = (HANDLE) _get_osfhandle(_fileno(f));
+        DWORD type = GetFileType(h);
+        if (type != FILE_TYPE_DISK) return type == FILE_TYPE_PIPE || type == FILE_TYPE_CHAR;
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(h, &info)) return false;
+        device = info.dwVolumeSerialNumber;
+        index = ((uint64_t) info.nFileIndexHigh << 32) | info.nFileIndexLow;
+#else
+        struct stat info;
+        if (fstat(fileno(f), &info)) return false;
+        if (!S_ISREG(info.st_mode)) return true;
+        device = info.st_dev;
+        index = info.st_ino;
+#endif
+        regular = true;
+        return true;
+    }
+    bool matches(const FileIdentity &other) const {
+        return regular && other.regular && device == other.device && index == other.index;
+    }
+};
+
+static FILE *OpenOutput(const char *path, const FileIdentity &audio, const FileIdentity &cover) {
+#ifdef _WIN32
+    FILE *f = open_utf8(path, L"ab");
+#else
+    FILE *f = open_utf8(path, "ab");
+#endif
+    if (!f) return nullptr;
+    FileIdentity dest;
+    bool ok = dest.read(f);
+    if (dest.matches(audio) || dest.matches(cover)) {
+        fprintf(stderr, "output refers to an input file: %s\n", path);
+        ok = false;
+    }
+    if (ok && f != stdout && dest.regular) {
+#ifdef _WIN32
+        ok = _chsize_s(_fileno(f), 0) == 0;
+#else
+        ok = ftruncate(fileno(f), 0) == 0;
+#endif
+    }
+    if (ok) return f;
+    if (f != stdout) fclose(f);
+    return nullptr;
+}
 
 /* 64-bit file size via the current position (ftell overflows a 32-bit long on
  * Windows for files > 2 GB, which otherwise silently corrupts large reads). */
@@ -140,25 +202,33 @@ static uint64_t EstimatePeakRAM(uint64_t fileBytes, int bits, bool willResample)
 
 /* --------------------- output frame-chain validation ------------------- *
  * Walk the encoded MP3 frame by frame, following each frame's size to the
- * next. Returns false if the chain ever lands on something that isn't a valid
- * frame header (i.e. the repacker desynced the stream). Skips a leading
- * Info/Xing/ID3v2 frame naturally since those are valid MPEG frames too. */
-static bool FrameChainValid(const std::vector<unsigned char> &d) {
+ * next. Return the coded audio frame count, excluding a leading Info/Xing
+ * frame, or -1 for an incomplete or invalid chain. */
+static int CountAudioFrames(const std::vector<unsigned char> &d) {
     int64_t sz = (int64_t) d.size();
-    long pos = 0;
+    int64_t pos = 0;
     /* Skip an ID3v2 tag if present. */
     if (sz > 10 && d[0] == 'I' && d[1] == 'D' && d[2] == '3')
         pos = 10 + (((d[6] & 0x7F) << 21) | ((d[7] & 0x7F) << 14) | ((d[8] & 0x7F) << 7) | (d[9] & 0x7F));
     /* Find first sync. */
     while (pos + 4 < sz && !mp3::IsValidFrame(d.data() + pos)) pos++;
-    if (pos + 4 >= sz) return false;          // no frames at all
+    if (pos + 4 >= sz) return -1;
+    const int64_t first = pos;
+    int frames = 0;
     while (pos + 4 <= sz) {
-        if (!mp3::IsValidFrame(d.data() + pos)) return false;
-        int fb = mp3::GetFrameSize(d.data() + pos);
-        if (fb < 24) return false;
+        const unsigned char *frame = d.data() + pos;
+        if (!mp3::IsValidFrame(frame)) return -1;
+        int fb = mp3::GetFrameSize(frame);
+        if (pos + fb > sz) return -1;
+        frames++;
+        if (pos == first) {
+            int off = mp3::GetHeaderLength(frame) + mp3::GetSideInfoLength(frame);
+            if (off + 4 <= fb && (!memcmp(frame + off, "Info", 4) || !memcmp(frame + off, "Xing", 4)))
+                frames--;
+        }
         pos += fb;
     }
-    return true;
+    return pos == sz ? frames : -1;
 }
 
 /* ------------------------------ WAV reader ------------------------------ */
@@ -201,7 +271,7 @@ static bool     g_inputWasFlac = false; /* true if the last ReadWav decoded FLAC
  * is converted to 16-bit signed interleaved samples (what the encoder takes).
  * 16-bit PCM is copied verbatim so that path stays bit-identical to before.
  * Also transparently dispatches to the AIFF parser for FORM/AIFF input. */
-static bool ReadWav(const char *path, WavData &w) {
+static bool ReadWav(const char *path, WavData &w, FileIdentity &source) {
 #ifdef _WIN32
     FILE *f = open_utf8(path, L"rb");
 #else
@@ -209,6 +279,11 @@ static bool ReadWav(const char *path, WavData &w) {
 #endif
     if (!f) { fprintf(stderr, "cannot open input: %s\n", path); return false; }
     bool isStdin = (path[0] == '-' && path[1] == '\0');
+    if (!source.read(f)) {
+        fprintf(stderr, "cannot identify input: %s\n", path);
+        if (!isStdin) fclose(f);
+        return false;
+    }
     std::vector<u8> buf;
     int64_t sz2 = isStdin ? -1 : FileSize64(f);
     if (!isStdin && sz2 >= 0) {
@@ -408,7 +483,7 @@ static bool ReadAiff(const std::vector<u8> &buf, WavData &w) {
 class SuperEncoder {
     EncoderConfig             config;
     MemDriver                *driver;
-    std::vector<SuperWorker*> workers;
+    std::vector<std::unique_ptr<SuperWorker>> workers;
     std::vector<bool>         workerResultsSeen;
     SuperRepacker            *repacker = nullptr;
 
@@ -441,25 +516,11 @@ SuperEncoder::SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThre
     driver = drv;
     sampleBytes = cfg.useFloat ? (int) sizeof(float) : (int) sizeof(short);
 
-    /* Determine frameSize from a throwaway context (via the selected engine). */
-    const LameEngine &e = SelectLameEngine();
-    lame_t probe = e.init();
-    e.set_in_samplerate(probe, config.rate);
-    e.set_num_channels(probe, config.channels);
-    if (config.vbrMode == vbr_off) e.set_brate(probe, config.bitrate);
-    else if (config.vbrMode == vbr_abr) { e.set_VBR(probe, vbr_abr); e.set_VBR_mean_bitrate_kbps(probe, config.abrBitrate); }
-    else { e.set_VBR(probe, vbr_mtrh); e.set_VBR_quality(probe, config.vbrQuality / 10.0); }
-    e.init_params(probe);
-    frameSize = e.get_framesize(probe);
-    e.close(probe);
-
-    /* Overlap: disabled for single thread, else ~4*1152/frameSize frames. */
-    if (numThreads == 1) overlap = 0;
-    else                 overlap = 4 * 1152 / frameSize;
-
-    for (int i = 0; i < numThreads; i++) workers.push_back(new SuperWorker(config, overlap));
+    for (int i = 0; i < numThreads; i++) workers.push_back(std::make_unique<SuperWorker>(config, numThreads > 1));
+    frameSize = workers.front()->GetFrameSize();
+    overlap = numThreads == 1 ? 0 : 4 * 1152 / frameSize;
     workerResultsSeen.resize(workers.size(), false);
-    for (auto *w : workers) w->Start();
+    for (auto &w : workers) w->Start();
 
     repacker = new SuperRepacker(driver);
     repacker->EnableRateControl(8000, 320000);
@@ -467,7 +528,6 @@ SuperEncoder::SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThre
 
 SuperEncoder::~SuperEncoder() {
     delete repacker;
-    for (auto *w : workers) delete w;
 }
 
 void SuperEncoder::WriteData(const void *data, int numSamples) {
@@ -497,7 +557,7 @@ int SuperEncoder::EncodeFrames(bool flush) {
     if (framesToProcess <= 0 || (flush && framesToProcess < overlap)) {
         if (flush) {
             int workerIndex = nextWorker % workers.size();
-            SuperWorker *w0 = workers[workerIndex];
+            SuperWorker *w0 = workers[workerIndex].get();
             w0->WaitUntilReady();
             w0->Lock();
             if (w0->GetPacketSizes().size() != 0)
@@ -513,7 +573,7 @@ int SuperEncoder::EncodeFrames(bool flush) {
     } else
     while (bufSamples - framesProcessed * samplesPerFrame >= samplesPerFrame * framesToProcess) {
         int workerIndex = nextWorker % workers.size();
-        SuperWorker *workerToUse = workers[workerIndex];
+        SuperWorker *workerToUse = workers[workerIndex].get();
 
         workerToUse->WaitUntilReady();
 
@@ -541,7 +601,7 @@ int SuperEncoder::EncodeFrames(bool flush) {
     /* Drain remaining workers. */
     for (int i = 0; i < (int) workers.size(); i++) {
         int workerIndex = nextWorker % workers.size();
-        SuperWorker *workerToUse = workers[workerIndex];
+        SuperWorker *workerToUse = workers[workerIndex].get();
         workerToUse->WaitUntilReady();
         workerToUse->Lock();
         if (workerToUse->GetPacketSizes().size() != 0)
@@ -642,8 +702,29 @@ void SuperEncoder::Finish() {
     driver->Seek(0);
     driver->WriteData(tag.data(), (int) tag.size());
 
-    for (auto *w : workers) w->Quit();
-    for (auto *w : workers) w->Wait();
+    for (auto &w : workers) w->Quit();
+    for (auto &w : workers) w->Wait();
+}
+
+static bool EncodeAudio(const EncoderConfig &cfg, MemDriver &output, const WavData &wav,
+                        int &threads, bool autoThreads) {
+    std::unique_ptr<SuperEncoder> encoder;
+    while (!encoder) {
+        try {
+            encoder = std::make_unique<SuperEncoder>(cfg, &output, threads);
+        } catch (const std::system_error &e) {
+            if (!autoThreads || threads == 1 || e.code() != std::errc::resource_unavailable_try_again) {
+                fprintf(stderr, "error: could not start encoder with %d worker(s): %s\n", threads, e.what());
+                return false;
+            }
+            int reduced = threads / 2;
+            fprintf(stderr, "could not start %d encoder workers; retrying with %d\n", threads, reduced);
+            threads = reduced;
+        }
+    }
+    encoder->WriteData(wav.data(), (int) wav.count());
+    encoder->Finish();
+    return true;
 }
 
 /* Ask LAME which output sample rate it would choose for this exact encoder
@@ -655,12 +736,13 @@ void SuperEncoder::Finish() {
  * chunk. We probe LAME here so we can pre-resample with r8brain to the SAME rate
  * LAME would have picked, keeping the 1:1 invariant intact (and getting HQ
  * resampling for free). Returns the chosen out rate, or inRate on any failure. */
-static int ProbeLameOutRate(const EncoderConfig &cfg, int inRate) {
+static int ProbeLameOutRate(EncoderConfig &cfg, int inRate) {
     const LameEngine &e = SelectLameEngine();
     lame_t p = e.init();
     if (!p) return inRate;
     e.set_in_samplerate(p, inRate);
     e.set_num_channels(p, cfg.channels > 0 ? cfg.channels : 2);
+    e.set_mode(p, cfg.stereoMode);
     if (cfg.vbrMode == vbr_off) {
         e.set_brate(p, cfg.bitrate);
     } else if (cfg.vbrMode == vbr_abr) {
@@ -668,20 +750,28 @@ static int ProbeLameOutRate(const EncoderConfig &cfg, int inRate) {
         e.set_VBR_mean_bitrate_kbps(p, cfg.abrBitrate);
     } else { /* vbr_mtrh */
         e.set_VBR(p, vbr_mtrh);
-        e.set_VBR_quality(p, cfg.vbrQuality / 10.0f);
+        e.set_VBR_quality(p, cfg.vbrQuality);
     }
     if (cfg.quality >= 0) e.set_quality(p, cfg.quality);
     int out = inRate;
     if (e.init_params(p) >= 0) {
         int r = e.get_out_samplerate(p);
-        if (r > 0) out = r;
+        if (r > 0) {
+            out = r;
+            if (cfg.vbrMode == vbr_mtrh) {
+                /* Forcing the worker rate bypasses LAME's automatic VBR
+                 * quality and filter selection. Carry both decisions over. */
+                cfg.vbrQuality = e.get_VBR_quality(p);
+                cfg.lowpass = e.get_lowpassfreq(p);
+            }
+        }
     }
     e.close(p);
     return out;
 }
 
 /* --------------------------------- main -------------------------------- */
-#define SUPERLAME_VERSION   "1.1.1"
+#define SUPERLAME_VERSION   "1.1.2"
 #define SUPERLAME_LAME_VER  "3.101 beta 3 (SVN r6531)"
 #define SUPERLAME_MPG123    "1.33.6"
 
@@ -713,8 +803,8 @@ static void usage(const char *prog, FILE *f = stdout) {
     fprintf(f, "\n");
     fprintf(f, "OPTIONS:\n");
     fprintf(f, "    -b n            CBR bitrate in kbps (default 192)\n");
-    fprintf(f, "    --abr n         ABR (average) bitrate in kbps\n");
-    fprintf(f, "    -V n            VBR quality 0..9  (0=best/biggest, 9=smallest)\n");
+    fprintf(f, "    --abr n         ABR (average) bitrate in kbps, 8..320\n");
+    fprintf(f, "    -V n            VBR quality 0..9.999 (0=best, decimals accepted)\n");
     fprintf(f, "    --preset p      medium / standard / extreme / insane, or 8..320 (ABR)\n");
     fprintf(f, "    --resample f    output sample rate in kHz or Hz (default: automatic)\n");
     fprintf(f, "    -q n            encoder quality 0..9 (slow..fast)\n");
@@ -746,8 +836,8 @@ static void longhelp(const char *prog) {
     usage(prog);
     printf("\n");
     printf("RATE CONTROL (pick one; VBR recommended):\n");
-    printf("    VBR  -V0..-V9    variable bitrate, quality-targeted (modern psymodel)\n");
-    printf("    CBR  -b n        constant bitrate (8..320 kbps for MPEG-1)\n");
+    printf("    VBR  -V0..-V9.999  variable bitrate, e.g. -V3.3 (modern psymodel)\n");
+    printf("    CBR  -b n        standard MP3 bitrate (8..320 kbps across MPEG versions)\n");
     printf("    ABR  --abr n     average bitrate, VBR-like quality at a size target\n");
     printf("\n");
     printf("SAMPLE RATE:\n");
@@ -755,8 +845,8 @@ static void longhelp(const char *prog) {
     printf("    kHz hi-res) are resampled to the nearest legal rate with r8brain\n");
     printf("    (high quality, linear phase), parallelized across cores, BEFORE the\n");
     printf("    encode split. 88.2/176.4 kHz map to 44.1; 96/192 kHz map to 48.\n");
-    printf("    --resample forces a specific output rate. At low bitrates the rate is\n");
-    printf("    auto-lowered (like LAME) so bits aren't wasted on unusable bandwidth.\n");
+    printf("    --resample accepts 8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz,\n");
+    printf("    or the equivalent in Hz. Automatic mode can lower the rate at low bitrates.\n");
     printf("\n");
     printf("MULTITHREADING (SuperFast):\n");
     printf("    Audio is split into overlapping chunks encoded by N parallel LAME\n");
@@ -891,20 +981,42 @@ static void version() {
 static const char *modeName(int vbrMode) {
     return vbrMode == vbr_off ? "CBR" : vbrMode == vbr_abr ? "ABR" : "VBR";
 }
-static const char *stereoName(int m) {
-    return m == 1 ? "mono" : m == 2 ? "stereo" : m == 3 ? "joint stereo" : "auto (joint stereo)";
+static const char *stereoName(MPEG_mode m) {
+    return m == MONO ? "mono" : m == STEREO ? "stereo" : m == JOINT_STEREO ? "joint stereo" : "auto (joint stereo)";
+}
+
+template<typename T>
+static bool ParseNumber(const char *s, T lo, T hi, T &out) {
+    if (!s) return false;
+    const char *end = s + strlen(s);
+    if (*s == '+') ++s;
+    if (s == end || *s == '-' || *s == '+') return false;
+    T value;
+    auto result = std::from_chars(s, end, value);
+    if (result.ec != std::errc{} || result.ptr != end || !(value >= lo && value <= hi)) return false;
+    out = value;
+    return true;
+}
+
+static bool StandardBitrate(int rate, int version) {
+    for (int bps : mp3::bitrates[version])
+        if (bps == rate * 1000) return true;
+    return false;
 }
 
 int main(int argc, char **argv) {
     EncoderConfig cfg;
     int numThreads = 0;
     bool verbose = false, quiet = false, decode = false;
+    bool explicitBitrate = false;
     int  benchRuns = 0;       /* --bench[=N]: 0 = off, N = encode repetitions */
     int  resampleTo = 0;      /* --resample: explicit output rate (Hz), 0 = auto */
     TagConfig tag;
     const char *coverPath = nullptr;   /* --ti: album-art image file (0 = none) */
     const char *inPath = nullptr, *outPath = nullptr;
     const char *prog = "SuperLAME";
+    std::string info;
+    FileIdentity audioFile, coverFile;
 
 #ifdef _WIN32
     /* Render our UTF-8 output correctly in the console. Without this the UTF-8
@@ -951,7 +1063,7 @@ int main(int argc, char **argv) {
         };
         auto is = [&](const char *flag) {
             size_t fl = strlen(flag);
-            return a.compare(0, fl, flag) == 0 && (a.size() == fl || a.size() > fl);
+            return a.compare(0, fl, flag) == 0;
         };
 
         const char *val;
@@ -960,15 +1072,23 @@ int main(int argc, char **argv) {
         else if (a == "--quiet")               { quiet = true; }
         else if (a == "--bench")               { benchRuns = 1; }
         else if (a.compare(0, 8, "--bench=") == 0) {
-            benchRuns = atoi(a.c_str() + 8);
-            if (benchRuns < 1 || benchRuns > 1000) {
+            if (!ParseNumber(a.c_str() + 8, 1, 1000, benchRuns)) {
                 fprintf(stderr, "--bench=N: N must be 1..1000\n"); return 1;
             }
         }
         else if (a == "--resample" && i + 1 < argc) {
             /* Accept kHz (e.g. 44.1) or Hz (e.g. 44100), like LAME. */
-            double v = atof(argv[++i]);
-            resampleTo = (int) (v < 1000 ? v * 1000 + 0.5 : v + 0.5);
+            double v;
+            const char *rate = argv[++i];
+            resampleTo = 0;
+            if (ParseNumber(rate, 8.0, 48000.0, v)) {
+                int hz = (int) std::round(v < 1000 ? v * 1000 : v);
+                if (IsLegalMp3Rate(hz) && (v == hz || v == hz / 1000.0)) resampleTo = hz;
+            }
+            if (!resampleTo) {
+                fprintf(stderr, "invalid --resample rate '%s': expected an MP3 sample rate in Hz or kHz\n", rate);
+                return 1;
+            }
         }
         /* ID3 tag fields (LAME-compatible flags). */
         else if (a == "--tt" && i + 1 < argc)  { tag.title   = argv[++i]; tag.any = true; }
@@ -979,42 +1099,84 @@ int main(int argc, char **argv) {
         else if (a == "--tn" && i + 1 < argc)  { tag.track   = argv[++i]; tag.any = true; }
         else if (a == "--tg" && i + 1 < argc)  { tag.genre   = argv[++i]; tag.any = true; }
         else if (a == "--ti" && i + 1 < argc)  { coverPath = argv[++i]; }   /* album art */
-        else if (a == "--id3v1-only")          { tag.v2 = false; }
-        else if (a == "--id3v2-only")          { tag.v1 = false; }
+        else if (a == "--id3v1-only")          { tag.v1 = true; tag.v2 = false; }
+        else if (a == "--id3v2-only")          { tag.v1 = false; tag.v2 = true; }
         else if (a == "--add-id3v2")           { tag.v2 = true;  }
         /* LAME-compatible presets (map to our VBR/CBR/ABR config). */
         else if (a == "--preset" && i + 1 < argc) {
             std::string ps = argv[++i];
-            if      (ps == "medium")   { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 40; }
-            else if (ps == "standard") { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 20; }
+            if      (ps == "medium")   { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 4; }
+            else if (ps == "standard") { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 2; }
             else if (ps == "extreme")  { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 0;  }
-            else if (ps == "insane")   { cfg.vbrMode = vbr_off;  cfg.bitrate    = 320; }
+            else if (ps == "insane")   { cfg.vbrMode = vbr_off;  cfg.bitrate    = 320; explicitBitrate = true; }
             else {
-                int br = atoi(ps.c_str());
-                if (br >= 8 && br <= 320) { cfg.vbrMode = vbr_abr; cfg.abrBitrate = br; }
+                int br;
+                if (ParseNumber(ps.c_str(), 8, 320, br)) { cfg.vbrMode = vbr_abr; cfg.abrBitrate = br; explicitBitrate = true; }
                 else { fprintf(stderr, "unknown --preset '%s' (medium/standard/extreme/insane or 8..320)\n", ps.c_str()); return 1; }
             }
         }
-        else if (a == "-h" || a == "--help")   { usage(prog); return 0; }
-        else if (a == "--longhelp")            { longhelp(prog); return 0; }
-        else if (a == "--about")               { about(); return 0; }
-        else if (a == "--features")            { features(); return 0; }
-        else if (a == "--license")             { license(); return 0; }
-        else if (a == "--version")             { version(); return 0; }
-        else if (a == "--abr" && i + 1 < argc) { cfg.vbrMode = vbr_abr; cfg.abrBitrate = atoi(argv[++i]); }
-        else if (is("-b") && (val = optval("-b"))) { cfg.vbrMode = vbr_off;  cfg.bitrate    = atoi(val); }
-        else if (is("-V") && (val = optval("-V"))) { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = atoi(val) * 10; }
-        else if (is("-q") && (val = optval("-q"))) { cfg.quality    = atoi(val); }
-        else if (is("-t") && (val = optval("-t"))) { numThreads     = atoi(val); }
-        else if (is("-m") && (val = optval("-m"))) { char c = val[0]; cfg.stereoMode = c=='m'?1:c=='s'?2:c=='j'?3:0; }
+        else if (a == "-h" || a == "--help" || a == "--longhelp" || a == "--about" ||
+                 a == "--features" || a == "--license" || a == "--version") { if (info.empty()) info = a; }
+        else if (a == "--abr") {
+            if (!ParseNumber(optval("--abr"), 8, 320, cfg.abrBitrate)) {
+                fprintf(stderr, "invalid --abr bitrate: expected an integer from 8 to 320\n"); return 1;
+            }
+            cfg.vbrMode = vbr_abr;
+            explicitBitrate = true;
+        }
+        else if (is("-b")) {
+            if (!ParseNumber(optval("-b"), 8, 320, cfg.bitrate) ||
+                !(StandardBitrate(cfg.bitrate, 2) || StandardBitrate(cfg.bitrate, 3))) {
+                fprintf(stderr, "invalid -b bitrate: expected a standard MP3 bitrate in kbps\n"); return 1;
+            }
+            cfg.vbrMode = vbr_off;
+            explicitBitrate = true;
+        }
+        else if (is("-V")) {
+            val = optval("-V");
+            double quality;
+            if (!ParseNumber(val, 0.0, 9.999, quality)) {
+                fprintf(stderr, "invalid -V quality '%s': expected a number from 0 to 9.999\n", val ? val : "");
+                return 1;
+            }
+            cfg.vbrMode = vbr_mtrh;
+            cfg.vbrQuality = (float) quality;
+        }
+        else if (is("-q")) {
+            if (!ParseNumber(optval("-q"), 0, 9, cfg.quality)) {
+                fprintf(stderr, "invalid -q quality: expected an integer from 0 to 9\n"); return 1;
+            }
+        }
+        else if (is("-t")) {
+            if (!ParseNumber(optval("-t"), 0, INT_MAX, numThreads)) {
+                fprintf(stderr, "invalid -t thread count: expected a nonnegative integer\n"); return 1;
+            }
+        }
+        else if (is("-m")) {
+            val = optval("-m");
+            if (!val || strlen(val) != 1 || !strchr("amsj", *val)) {
+                fprintf(stderr, "invalid -m mode: expected a, m, s, or j\n"); return 1;
+            }
+            cfg.stereoMode = *val=='m'?MONO:*val=='s'?STEREO:*val=='j'?JOINT_STEREO:NOT_SET;
+        }
         else if (a.size() && a[0] == '-' && a != "-") {
             fprintf(stderr, "unknown option: %s  (try --help)\n", argv[i]);
             return 1;
         }
         else if (!inPath)  inPath  = argv[i];
         else if (!outPath) outPath = argv[i];
+        else { fprintf(stderr, "unexpected extra filename: %s\n", argv[i]); return 1; }
     }
 
+    if (!info.empty()) {
+        if (info == "--longhelp") longhelp(prog);
+        else if (info == "--about") about();
+        else if (info == "--features") features();
+        else if (info == "--license") license();
+        else if (info == "--version") version();
+        else usage(prog);
+        return 0;
+    }
     /* --bench makes the output file optional (default: encode in RAM, write
      * nothing). If one IS given, it's honored -- bench-and-keep. */
     if (!inPath || (!outPath && benchRuns == 0)) { usage(prog, stderr); return 1; }
@@ -1022,7 +1184,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "--bench is an encoder benchmark; it cannot be combined with --decode.\n");
         return 1;
     }
-    if (numThreads <= 0) numThreads = (int) std::max(1u, std::thread::hardware_concurrency());
+    const bool autoThreads = numThreads <= 0;
+    if (autoThreads) numThreads = (int) std::max(1u, std::thread::hardware_concurrency());
 
     /* All run-time status output goes to stderr (like stock LAME), so it stays
      * visible -- and can't corrupt the stream -- when the MP3 rides stdout. */
@@ -1037,6 +1200,10 @@ int main(int argc, char **argv) {
 #endif
         if (!mf) { fprintf(stderr, "cannot open input: %s\n", inPath); return 1; }
         bool mp3IsStdin = (inPath[0] == '-' && inPath[1] == '\0');
+        if (!audioFile.read(mf)) {
+            if (!mp3IsStdin) fclose(mf);
+            fprintf(stderr, "cannot identify input: %s\n", inPath); return 1;
+        }
         std::vector<unsigned char> mp3;
         if (!mp3IsStdin) {
             int64_t msz = FileSize64(mf);
@@ -1069,11 +1236,7 @@ int main(int argc, char **argv) {
         if (!DecodeMp3(mp3, pcm, rate, channels)) { fprintf(stderr, "decode failed (not an MP3?)\n"); return 1; }
         auto td1 = std::chrono::steady_clock::now();
 
-#ifdef _WIN32
-        FILE *wf = open_utf8(outPath, L"wb");
-#else
-        FILE *wf = open_utf8(outPath, "wb");
-#endif
+        FILE *wf = OpenOutput(outPath, audioFile, coverFile);
         if (!wf || !WriteWav(wf, pcm, rate, channels)) { if (wf) fclose(wf); fprintf(stderr, "write failed: %s\n", outPath); return 1; }
         if (fclose(wf) != 0) { fprintf(stderr, "write failed: %s\n", outPath); return 1; }
 
@@ -1135,7 +1298,7 @@ int main(int argc, char **argv) {
     g_inputWasFlac = false;
     auto tRead0 = std::chrono::steady_clock::now();
     try {
-        if (!ReadWav(inPath, wav)) return 1;
+        if (!ReadWav(inPath, wav, audioFile)) return 1;
     } catch (const std::bad_alloc &) {
         fprintf(stderr, "error: out of memory reading input (file too large for available RAM).\n");
         return 1;
@@ -1165,7 +1328,7 @@ int main(int argc, char **argv) {
 
     /* Album art (APIC). Priority: --ti <file> (explicit) beats FLAC-embedded art.
      * We accept only JPEG/PNG (what players render); anything else is refused
-     * with a clear message. Large art forces ID3v2.4 (v2.3 caps APIC at 128K). */
+     * with a clear message. Only an enabled ID3v2 tag can carry artwork. */
     {
         std::vector<unsigned char> art;
         const char *artSource = nullptr;
@@ -1177,6 +1340,10 @@ int main(int argc, char **argv) {
 #endif
             if (!cf) { fprintf(stderr, "cannot open album-art file: %s\n", coverPath); return 1; }
             bool artIsStdin = (coverPath[0] == '-' && coverPath[1] == '\0');
+            if (!coverFile.read(cf)) {
+                if (!artIsStdin) fclose(cf);
+                fprintf(stderr, "cannot identify album-art file: %s\n", coverPath); return 1;
+            }
             if (!artIsStdin) {
                 int64_t asz = FileSize64(cf);
                 if (asz > 0) { art.resize((size_t) asz);
@@ -1193,17 +1360,16 @@ int main(int argc, char **argv) {
             }
             if (art.empty()) { fprintf(stderr, "album-art file is empty or unreadable: %s\n", coverPath); return 1; }
             artSource = coverPath;
-        } else if (g_inputWasFlac && !g_flacMeta.art.data.empty()) {
+        } else if (tag.v2 && g_inputWasFlac && !g_flacMeta.art.data.empty()) {
             art = g_flacMeta.art.data;             /* embedded front cover */
             artSource = "embedded FLAC cover";
         }
-        if (!art.empty()) {
+        if (tag.v2 && !art.empty()) {
             const char *mime = SniffCoverMime(art);
             if (!mime) {
                 fprintf(stderr, "album art: %s is not JPEG or PNG; skipping "
                         "(MP3 players only display JPEG/PNG cover art).\n", artSource);
             } else {
-                if (art.size() > 128 * 1024) tag.v2 = true;   /* ensure v2 on */
                 /* Large images require ID3v2.4 (LAME caps APIC at 128K under
                  * v2.3). We already emit v2.4+UTF8 in RenderTags, so this is
                  * covered; just note it for the user on very large art. */
@@ -1231,9 +1397,10 @@ int main(int argc, char **argv) {
      * config needlessly downsampled mono files. */
     cfg.channels = wav.channels;
 
+    const float requestedVbrQuality = cfg.vbrQuality;
     int dstRate = wav.rate;
     if (resampleTo > 0) {
-        dstRate = NearestMp3Rate(resampleTo);           /* snap to a legal rate */
+        dstRate = resampleTo;
     } else {
         /* Ask LAME what output rate it would use for this config. This inherits
          * LAME's exact auto-downsample decision -- for CBR/ABR *and* VBR (the
@@ -1243,6 +1410,20 @@ int main(int argc, char **argv) {
         int lameRate = ProbeLameOutRate(cfg, wav.rate);
         if (lameRate > 0 && lameRate != wav.rate) dstRate = NearestMp3Rate(lameRate);
         else if (!IsLegalMp3Rate(wav.rate))       dstRate = NearestMp3Rate(wav.rate);
+    }
+
+    /* LAME silently rounds/clamps bitrates outside the output MPEG version's
+     * limits. Preserve its automatic default, but honor explicit requests. */
+    if (explicitBitrate && cfg.vbrMode != vbr_mtrh) {
+        bool cbr = cfg.vbrMode == vbr_off;
+        int bitrate = cbr ? cfg.bitrate : cfg.abrBitrate;
+        int min = dstRate >= 32000 ? 32 : 8;
+        int max = dstRate >= 32000 ? 320 : dstRate >= 16000 ? 160 : 64;
+        if (bitrate < min || bitrate > max || (cbr && !StandardBitrate(bitrate, dstRate >= 32000 ? 3 : 2))) {
+            fprintf(stderr, "%s %d kbps is unavailable at %d Hz; choose another bitrate or --resample rate\n",
+                    cbr ? "CBR" : "ABR", bitrate, dstRate);
+            return 1;
+        }
     }
 
     double benchResampleSecs = 0.0;
@@ -1281,7 +1462,8 @@ int main(int argc, char **argv) {
     if (cfg.vbrMode != vbr_mtrh && effQ >= 0 && effQ < 4) { effQ = 4; clamped = true; }
 
     if (verbose && !quiet) {
-        const int spf = 1152;
+        const int spf = cfg.rate >= 32000 ? 1152 : 576;
+        const char *mpeg = cfg.rate >= 32000 ? "MPEG-1" : cfg.rate >= 16000 ? "MPEG-2" : "MPEG-2.5";
         double ratio = (double) cfg.rate * cfg.channels * 16
                      / ((cfg.vbrMode == vbr_off ? cfg.bitrate : cfg.abrBitrate) * 1000.0);
         fprintf(stderr, "\n");
@@ -1290,11 +1472,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Engine: %s   CPU: %s   Threads: %d\n",
                 SelectLameEngine().name, CpuDescription(), numThreads);
         if (cfg.vbrMode == vbr_mtrh)
-            fprintf(stderr, "Encoding as %.3g kHz %s MPEG-1 Layer III  VBR -V%d\n",
-                    cfg.rate / 1000.0, stereoName(cfg.stereoMode), cfg.vbrQuality / 10);
+            fprintf(stderr, "Encoding as %.3g kHz %s %s Layer III  VBR -V%g\n",
+                    cfg.rate / 1000.0, stereoName(cfg.stereoMode), mpeg, requestedVbrQuality);
         else
-            fprintf(stderr, "Encoding as %.3g kHz %s MPEG-1 Layer III (%.1fx) %s %d kbps qval=%d\n",
-                    cfg.rate / 1000.0, stereoName(cfg.stereoMode), ratio, modeName(cfg.vbrMode),
+            fprintf(stderr, "Encoding as %.3g kHz %s %s Layer III (%.1fx) %s %d kbps qval=%d\n",
+                    cfg.rate / 1000.0, stereoName(cfg.stereoMode), mpeg, ratio, modeName(cfg.vbrMode),
                     cfg.vbrMode == vbr_off ? cfg.bitrate : cfg.abrBitrate, effQ < 0 ? 4 : effQ);
         if (clamped)
             fprintf(stderr, "CBR/ABR: -q %d clamped to 4 (bug #516 quality fix)\n", cfg.quality);
@@ -1305,7 +1487,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "\n");
     } else if (!quiet) {
         char rate[32];
-        if (cfg.vbrMode == vbr_mtrh)      snprintf(rate, sizeof rate, "VBR -V%d", cfg.vbrQuality / 10);
+        if (cfg.vbrMode == vbr_mtrh)      snprintf(rate, sizeof rate, "VBR -V%g", requestedVbrQuality);
         else if (cfg.vbrMode == vbr_abr)  snprintf(rate, sizeof rate, "ABR %d kbps", cfg.abrBitrate);
         else                              snprintf(rate, sizeof rate, "CBR %d kbps", cfg.bitrate);
         fprintf(stderr, "Encoding %s -> %s : %.3g kHz %s, %s, %d thread(s), %s\n",
@@ -1325,7 +1507,7 @@ int main(int argc, char **argv) {
     /* --bench=N repeats the encode on the already-in-RAM PCM: iterations are
      * pure encode+repack with zero I/O, so min-of-N isolates steady-state
      * speed. Without --bench this loop runs exactly once (unchanged behavior). */
-    struct BenchRun { double wall, cpu; bool stFallback; };
+    struct BenchRun { double wall, cpu; bool stFallback; int threads; };
     std::vector<BenchRun> benchRun;
     int totalRuns = benchRuns > 0 ? benchRuns : 1;
 
@@ -1336,10 +1518,7 @@ int main(int argc, char **argv) {
         double c0 = ProcessCpuSeconds();
         bool   stFallback = false;
         try {
-            SuperEncoder enc(cfg, &d, numThreads);
-            /* Feed all samples (frame-aligned chunks happen inside). */
-            enc.WriteData(wav.data(), (int) wav.count());
-            enc.Finish();
+            if (!EncodeAudio(cfg, d, wav, numThreads, autoThreads)) return 1;
         } catch (const std::bad_alloc &) {
             fprintf(stderr, "error: out of memory during encoding (file too large for available RAM).\n");
             return 1;
@@ -1349,16 +1528,15 @@ int main(int argc, char **argv) {
          * pathological dynamics where one frame's chaining is left inconsistent. If
          * the assembled stream's frame chain is broken anywhere, transparently
          * re-encode single-threaded (always correct) and use that instead. */
-        if (numThreads > 1 && !FrameChainValid(d.Bytes())) {
+        if (numThreads > 1 && CountAudioFrames(d.Bytes()) < 0) {
             /* Always report on stderr (even with --quiet): a desync is a real event
              * worth surfacing, and lets test harnesses detect it without decoding. */
             fprintf(stderr, "note: repacker produced an invalid frame; re-encoding single-threaded for a clean stream...\n");
             stFallback = true;
             try {
                 MemDriver clean;
-                SuperEncoder st(cfg, &clean, 1);
-                st.WriteData(wav.data(), (int) wav.count());
-                st.Finish();
+                int threads = 1;
+                if (!EncodeAudio(cfg, clean, wav, threads, false)) return 1;
                 d = std::move(clean);
             } catch (const std::bad_alloc &) {
                 fprintf(stderr, "error: out of memory during encoding (file too large for available RAM).\n");
@@ -1366,7 +1544,7 @@ int main(int argc, char **argv) {
             }
         }
         benchRun.push_back({ std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                             ProcessCpuSeconds() - c0, stFallback });
+                            ProcessCpuSeconds() - c0, stFallback, numThreads });
         driver = std::move(d);
     }
 
@@ -1377,7 +1555,7 @@ int main(int argc, char **argv) {
      * the thread count if printed bare). */
     if (benchRuns > 0) {
         double    audio  = (double) (wav.count() / cfg.channels) / cfg.rate;
-        long long frames = ((long long) (wav.count() / cfg.channels) + 1151) / 1152;
+        long long frames = CountAudioFrames(driver.Bytes());
         double    kbps   = driver.GetSize() * 8.0 / 1000.0 / (audio > 0 ? audio : 1);
 
         /* Aggregate set: warmup (run 1) discarded when N>=2; single-threaded
@@ -1392,7 +1570,7 @@ int main(int argc, char **argv) {
         bool reportIsFallback = false;
         std::vector<BenchRun> valid;
         for (size_t i = 0; i < benchRun.size(); i++) {
-            if (benchRun[i].stFallback)   continue;
+            if (benchRun[i].stFallback || benchRun[i].threads != numThreads) continue;
             if (totalRuns > 1 && i == 0)  continue;
             valid.push_back(benchRun[i]);
         }
@@ -1459,11 +1637,7 @@ int main(int argc, char **argv) {
     std::vector<unsigned char> id3v2, id3v1;
     if (tag.hasContent()) RenderTags(SelectLameEngine(), tag, id3v2, id3v1);
 
-#ifdef _WIN32
-    FILE *of = open_utf8(outPath, L"wb");
-#else
-    FILE *of = open_utf8(outPath, "wb");
-#endif
+    FILE *of = OpenOutput(outPath, audioFile, coverFile);
     bool toStdout = (outPath[0] == '-' && outPath[1] == '\0');
     bool wrote = false;
     if (of) {

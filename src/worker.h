@@ -19,9 +19,10 @@ struct EncoderConfig {
     int  vbrMode  = vbr_off; // vbr_off / vbr_abr / vbr_mtrh
     int  bitrate  = 192;     // CBR kbps
     int  abrBitrate = 192;   // ABR kbps
-    int  vbrQuality = 40;    // VBR quality *10 (so 40 => -V4); per SuperFast /10 convention
+    float vbrQuality = 4.0f;
+    int  lowpass = 0;        // resolved auto-VBR filter (0 = LAME default)
     int  quality  = -1;      // -q; -1 = leave at preset default
-    int  stereoMode = 0;     // 0 auto, 1 mono, 2 stereo, 3 joint
+    MPEG_mode stereoMode = NOT_SET;
     bool useFloat = false;   // true: samples are normalized +/-1.0 float (>16-bit sources)
 };
 
@@ -48,7 +49,7 @@ private:
     std::vector<unsigned char> packetBuffer;
     std::vector<int>        packetSizes;
 
-    int                     overlap;
+    bool                    parallel;
 
     /* Handoff signalling. `process`/`quit` transitions are made under
      * signalMutex and announced on signalCV, so both directions of the
@@ -67,7 +68,7 @@ private:
     void Run();
 
 public:
-    SuperWorker(const EncoderConfig &config, int overlap);
+    SuperWorker(const EncoderConfig &config, bool parallel);
     ~SuperWorker();
 
     void Start();
@@ -86,6 +87,7 @@ public:
     bool Release() { workerMutex.unlock(); return true; }
 
     bool IsReady() const { return !process.load(); }
+    int GetFrameSize() const { return frameSize; }
     bool IsFinalResult() const { return flush.load(); }
 
     /* Block (event wait, no polling) until this worker has finished its

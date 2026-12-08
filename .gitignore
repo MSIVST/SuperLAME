@@ -23,7 +23,7 @@ superfast-*/
 *.mp3
 *.ogg
 *.wv
-ALBUMS_WAV/
+*_WAV/
 SQAM/
 
 # Scratch

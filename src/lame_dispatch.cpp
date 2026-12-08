@@ -54,6 +54,9 @@ static void cpuidex(int regs[4], int leaf, int sub) {
   X_EXTERN(PFX, int,    lame_set_VBR, (lame_global_flags *, vbr_mode)) \
   X_EXTERN(PFX, int,    lame_set_VBR_mean_bitrate_kbps, (lame_global_flags *, int)) \
   X_EXTERN(PFX, int,    lame_set_VBR_quality, (lame_global_flags *, float)) \
+  X_EXTERN(PFX, float,  lame_get_VBR_quality, (const lame_global_flags *)) \
+  X_EXTERN(PFX, int,    lame_get_lowpassfreq, (const lame_global_flags *)) \
+  X_EXTERN(PFX, int,    lame_set_lowpassfreq, (lame_global_flags *, int)) \
   X_EXTERN(PFX, int,    lame_init_params, (lame_global_flags *)) \
   X_EXTERN(PFX, int,    lame_get_framesize, (const lame_global_flags *)) \
   X_EXTERN(PFX, int,    lame_encode_buffer_interleaved, (lame_global_flags *, short[], int, unsigned char *, int)) \
@@ -86,6 +89,7 @@ static void cpuidex(int regs[4], int leaf, int sub) {
   CAT(PFX, lame_set_num_channels), \
   CAT(PFX, lame_set_brate), CAT(PFX, lame_set_quality), CAT(PFX, lame_set_mode), \
   CAT(PFX, lame_set_VBR), CAT(PFX, lame_set_VBR_mean_bitrate_kbps), CAT(PFX, lame_set_VBR_quality), \
+  CAT(PFX, lame_get_VBR_quality), CAT(PFX, lame_get_lowpassfreq), CAT(PFX, lame_set_lowpassfreq), \
   CAT(PFX, lame_init_params), CAT(PFX, lame_get_framesize), \
   CAT(PFX, lame_encode_buffer_interleaved), CAT(PFX, lame_encode_buffer), \
   CAT(PFX, lame_encode_buffer_interleaved_ieee_float), CAT(PFX, lame_encode_buffer_ieee_float), \

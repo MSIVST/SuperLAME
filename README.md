@@ -1,12 +1,18 @@
 # SuperLAME
 
-A multithreaded MP3 encoder built on LAME, using Robert Kausch's **SuperFast**
-technique to run many `libmp3lame` instances in parallel and reassemble a single
-bit-reservoir-correct MP3 — roughly **8× faster than stock single-threaded LAME**
-at the same quality.
+SuperLAME encodes WAV, AIFF, and FLAC audio to MP3 on 64-bit Windows. It uses
+LAME 3.101 beta 3 (SVN r6531) and can encode one file with multiple CPU threads.
+It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.33.6.
 
-It is also a small but fairly complete MP3 **codec**: encode, decode, wide input
-format support, high-quality resampling, and ID3 tagging.
+## Install and encode
+
+1. Download `SuperLAME-1.1.2-win64.zip` from the [1.1.2 release](https://github.com/MSIVST/SuperLAME/releases/tag/v1.1.2).
+2. Extract the ZIP. Open a terminal in the directory containing the executable.
+3. Encode a file at VBR quality 3.3. Supply a different filename for the output.
+
+```powershell
+.\SuperLAME-1.1.2.exe -V 3.3 -q 4 input.wav output.mp3
+```
 
 ## What's in the box
 
@@ -53,24 +59,52 @@ format support, high-quality resampling, and ID3 tagging.
 ## Usage
 
 ```
-SuperLAME-1.1.1 [options] <infile> [outfile.mp3]
+SuperLAME-1.1.2 [options] <infile> [outfile.mp3]
 
-  -b n            CBR bitrate (kbps)
-  --abr n         ABR (average) bitrate
-  -V n            VBR quality 0..9 (0=best)
+  -b n            standard MP3 CBR bitrate (kbps)
+  --abr n         ABR bitrate, 8..320 kbps
+  -V n            VBR quality 0..9.999 (0=best, e.g. -V3.3)
   --preset p      medium / standard / extreme / insane, or 8..320 (ABR)
-  --resample f    output sample rate (kHz or Hz; default automatic)
+  --resample f    8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz, or equivalent Hz
   -q n            encoder quality (clamped to >=4 for CBR/ABR: bug #516)
   -m mode         a=auto s=stereo m=mono j=joint
   -t n            worker threads (0 = all cores)
-  --decode        decode an MP3 to WAV
+  --decode        decode to WAV using the first MP3 segment's rate and channel count
   --bench[=N]     benchmark: encode in RAM, no output (N = repeat runs)
   --tt/--ta/...   ID3 tags   |   --ti cover.jpg   album art (JPEG/PNG)
   -v / --quiet    verbose / silent
   --version --about --features --longhelp --license
 ```
 
-Run `SuperLAME-1.1.1 --longhelp` for the full listing.
+Run `SuperLAME-1.1.2 --longhelp` for the full listing.
+
+### foobar2000 custom encoder
+
+1. In Converter Setup, open **Output format** and add a **Custom** encoder.
+2. Set **Encoder** to `SuperLAME-1.1.2.exe` and **Extension** to `mp3`.
+3. Set **Parameters** to `-V 3.3 -q 4 - %d`. The dash reads WAV from standard
+   input. foobar2000 replaces `%d` with the output filename.
+4. To pass a temporary WAV by filename, use `-V 3.3 -q 4 %s %d`.
+
+Omit `-t` for automatic thread selection. If Windows cannot start all requested
+workers in automatic mode, SuperLAME retries with fewer workers. Use `-t 10`
+to request ten workers explicitly.
+
+### CLI behavior
+
+In PowerShell, use `-V 3.3` or quote the attached argument as `'-V3.3'` so
+PowerShell passes the decimal value intact.
+
+An explicit CBR or ABR bitrate must be available at the selected output sample
+rate. For example, `-b144` is available at 24 kHz, and `-b320` at 44.1 kHz.
+
+SuperLAME rejects extra filenames and output paths that refer to an input file,
+including hard links. A parameter error returns a nonzero exit code.
+
+`--decode` uses the first MP3 segment's sample rate and channel count for the
+whole WAV. If a later segment changes format, the decoder converts it to that
+format. `--id3v1-only` writes supported text fields and omits cover art.
+Use `--id3v2-only` to write an ID3v2.4 tag with a JPEG or PNG cover.
 
 ## Using with FFmpeg
 
@@ -94,24 +128,12 @@ Xing/Info tag even on the pipe. Full verified list and command patterns:
 
 ## Building
 
-Requires clang/LLVM (for the `-march=znverN` intrinsics and r8brain SIMD — MSVC
-won't build the SIMD paths). **dr_flac** is vendored (`dr_flac/`); the other
-three sources are fetched (see [docs/BUILDING.md](docs/BUILDING.md)):
+Extract the source release. It includes the frontend, patched LAME r6531,
+libmpg123 1.33.6, the r8brain headers, and dr_flac. Build the decoder first,
+then the four encoder libraries, then the Windows executable. Follow the
+[Windows build and test instructions](docs/BUILDING.md).
 
-- LAME trunk **r6531**
-- **mpg123** ≥ 1.26 (built via its CMake port)
-- **r8brain-free-src** (header-only)
-
-Then:
-
-```sh
-bash build/build_dispatch.sh   # compile the four prefixed libmp3lame engines
-bash build/build_final.sh      # compile the frontend + link the final binary
-```
-
-See `docs/BUILDING.md` for the exact fetch/patch steps.
-
-## Notes & limits (honest)
+## Performance and limits
 
 - **Speed:** ~8× stock LAME in MT — measured on a Ryzen 7 5800X3D (v1.1.0,
   44-minute album, CBR 320): 13.8 s at 2 threads down to 3.9 s at 16
@@ -123,8 +145,9 @@ See `docs/BUILDING.md` for the exact fetch/patch steps.
 - **Memory:** the whole input, its float expansion, and the output MP3 are held
   in RAM, so practical input is ~1–2 GB (up to ~4 GB for plain 16-bit). Larger
   inputs are refused with a clear message rather than crashing.
-- Single-thread output is bit-identical to stock LAME; multi-thread differs only
-  by inaudible (<-45 dB) reservoir reconciliation at chunk seams.
+- In the 1.1.2 VBR comparison, 77 single-thread encodes matched the LAME
+  reference byte for byte when LAME kept the input sample rate. Multithreaded
+  encoding can produce different frame data at chunk boundaries.
 - Any output that needs a lower sample rate (high `-V` levels, low CBR/ABR, or
   `--resample`) is resampled up-front with r8brain — LAME's own per-frame
   resampler never runs inside a worker, which keeps MT length exactly equal to
@@ -138,8 +161,9 @@ See `docs/BUILDING.md` for the exact fetch/patch steps.
 ## Testing
 
 `tests/` contains the validation harnesses:
-- `regression.ps1` — validity, ST-vs-MT equivalence, znver3-vs-SSE2 parity,
-  low-bitrate frame-count preservation, and `--bench` semantics (50 checks).
+- `regression.ps1` — encoding validity, thread and engine parity, frame counts,
+  benchmarking, CLI validation, output protection, VBR mapping, cover tags,
+  and joined MP3 decoding.
 - `fuzz_input.ps1` — malformed WAV/AIFF/MP3/FLAC input fuzzing.
 - `flac_conformance.ps1` — the IETF CELLAR flac-test-files corpus.
 - `odaq.ps1` — objective ST-vs-MT parity over the ODAQ reference corpus.

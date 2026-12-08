@@ -4,8 +4,7 @@
 #include <algorithm>
 #include <cstring>
 
-SuperWorker::SuperWorker(const EncoderConfig &config, int iOverlap) {
-    overlap     = iOverlap;
+SuperWorker::SuperWorker(const EncoderConfig &config, bool parallel) : parallel(parallel) {
     channels    = config.channels;
     useFloat    = config.useFloat;
     sampleBytes = useFloat ? (int) sizeof(float) : (int) sizeof(short);
@@ -29,10 +28,7 @@ SuperWorker::SuperWorker(const EncoderConfig &config, int iOverlap) {
 
     if (config.quality >= 0) eng->set_quality(context, config.quality);
 
-    if      (config.stereoMode == 1) eng->set_mode(context, MONO);
-    else if (config.stereoMode == 2) eng->set_mode(context, STEREO);
-    else if (config.stereoMode == 3) eng->set_mode(context, JOINT_STEREO);
-    else                             eng->set_mode(context, NOT_SET);
+    eng->set_mode(context, config.stereoMode);
 
     switch (config.vbrMode) {
         default:
@@ -44,7 +40,8 @@ SuperWorker::SuperWorker(const EncoderConfig &config, int iOverlap) {
             break;
         case vbr_mtrh:
             eng->set_VBR(context, vbr_mtrh);
-            eng->set_VBR_quality(context, config.vbrQuality / 10.0);
+            eng->set_VBR_quality(context, config.vbrQuality);
+            eng->set_lowpassfreq(context, config.lowpass);
             break;
     }
 
@@ -127,7 +124,7 @@ void SuperWorker::Run() {
         }
 
         /* Flush at the end of each block in parallel mode. */
-        if (overlap > 0) {
+        if (parallel) {
             packetBuffer.resize(packetBuffer.size() + maxPacketSize);
             int dataLength = eng->encode_flush_nogap(
                 context, packetBuffer.data() + packetBuffer.size() - maxPacketSize, maxPacketSize);

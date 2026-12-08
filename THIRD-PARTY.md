@@ -1,14 +1,14 @@
 # Third-party components
 
-SuperLAME combines several projects. Most are **not** vendored here — fetch them
-per docs/BUILDING.md. The one exception is **dr_flac**, a single public-domain
-header that is vendored in `dr_flac/`. All licenses and notices apply.
+The release source archive includes the library sources used to build the
+Windows executable. The repository vendors dr_flac and the SuperFast port.
+See the [build instructions](docs/BUILDING.md) for the source layout.
 
 | Component | Version | License | Vendored? | Role |
 |-----------|---------|---------|-----------|------|
 | [LAME](https://lame.sourceforge.io/) | trunk r6531 ("3.101 beta 3") | LGPL v2 | no | MP3 encoder core (libmp3lame) |
 | [mpg123 / libmpg123](https://www.mpg123.de/) | >= 1.26 (1.33.6 used) | LGPL v2.1 | no | MP3 decoder (--decode) |
-| [r8brain-free-src](https://github.com/avaneev/r8brain-free-src) | latest | MIT | no | high-quality sample-rate conversion |
+| [r8brain-free-src](https://github.com/avaneev/r8brain-free-src) | `e71c31bf320f84210bb4bdcb57e296c39ce940f9` | MIT | no | high-quality sample-rate conversion |
 | [dr_flac](https://github.com/mackron/dr_libs) | v0.13.4 | public domain / MIT-0 | **yes** (`dr_flac/`) | FLAC input decoder |
 | [fre:ac / BoCA "SuperFast"](https://github.com/enzo1982/BoCA) | 2018 pre3 + BoCA fixes | GPL v2+ | no (ported) | parallel bit-reservoir repacker |
 | [maikmerten q4 patch](https://sourceforge.net/p/lame/bugs/516/) | 2024-07-25 | (LAME bug #516) | in `patches/` | CBR/ABR quality fix |

@@ -1,60 +1,70 @@
-# Building SuperLAME
+# Build SuperLAME 1.1.2 on Windows x64
 
-## Toolchain
-- **clang/LLVM** (required — MSVC cannot build the `-march=znverN` intrinsics or
-  r8brain's SIMD). Tested with clang 21 targeting `x86_64-*-windows-msvc`.
-- CMake (for the mpg123 build), NASM (for mpg123 asm), llvm-ar / llvm-objcopy.
-- **llvm-rc** (optional) — embeds the app icon + version info. If absent, the
-  build still succeeds, just without the icon.
+## 1. Extract the source archive
 
-## Vendored (no fetch needed)
-- **dr_flac** (`dr_flac/dr_flac.h`) — single-header FLAC decoder, already in the
-  repo. Compiled once via `src/dr_flac_impl.c`.
+Download `SuperLAME-1.1.2-source.zip` from the GitHub release. Extract it and
+open PowerShell in the directory that contains the following four folders.
 
-## Fetch the external sources
-Place these next to this repo (the build scripts expect them under
-a deps directory alongside this repo, or set `ROOT` when invoking build/*.sh):
+| Folder | Contents |
+| --- | --- |
+| `SuperLAME` | Frontend, dispatch code, dr_flac, Windows resources, build scripts, tests, and licenses |
+| `lame-r6531` | LAME 3.101 beta 3 encoder sources with the SuperLAME patches already applied |
+| `mpg123-1.33.6` | libmpg123 sources and CMake build files |
+| `r8brain` | r8brain-free-src headers from revision `e71c31bf320f84210bb4bdcb57e296c39ce940f9` |
 
-1. **LAME r6531** — SVN snapshot of trunk at revision 6531. Apply the patch in
-   `patches/` (maikmerten q4 fix) to `libmp3lame/lame.c`, plus the small
-   verbose-notice + `q_clamped_from` field described in docs/BUILD_PLAN.md.
-2. **mpg123** (>= 1.26) — build the static `libmpg123` via its `ports/cmake`
-   with clang (dynamic UCRT: `-D_DLL -D_MT --dependent-lib=msvcrt`). Add
-   `-ffile-prefix-map=<your mpg123 dir>=mpg123/` to `CMAKE_C_FLAGS_RELEASE` so
-   libmpg123's `__FILE__`-based error strings do not bake your local build path
-   into the final binary. (LAME already uses relative `__FILE__`, so only
-   mpg123 needs this.)
-3. **r8brain-free-src** — clone; header-only, no build step.
+For a Git checkout, place the three dependency folders from the release archive
+next to the checkout. The scripts use `build/lame-config.h` in the repository
+for the encoder configuration.
 
-## Build
-```sh
-bash build/build_dispatch.sh   # compiles libmp3lame FOUR times, one per CPU tier,
-                               # symbol-prefixing each engine:
-                               #   znver5 __zv5_ / znver4 __zv4_ / znver3 __l3v_ / x86-64 __lsse_
-bash build/build_final.sh      # compiles the frontend (+ dr_flac) and links ONE
-                               # binary with all four engines, mpg123, r8brain,
-                               # and (if llvm-rc present) the icon resource
+## 2. Set up the tools
+
+Install 64-bit LLVM, the Windows SDK and MSVC C++ build tools, CMake, MinGW Make,
+and Git for Windows. Make `clang`, `clang++`, `llvm-ar`, `llvm-nm`, `llvm-objcopy`,
+`llvm-rc`, `mingw32-make`, `cmake`, and Git Bash available on PATH. Use the
+Windows MSVC target shown by `clang --version`. The release was built with
+LLVM 22.1.6.
+
+## 3. Build the decoder
+
+Run these commands from the directory containing the four source folders.
+The prefix map removes the source directory from decoder diagnostic strings.
+
+```powershell
+$sourceDir = (Get-Location).Path.Replace('\','/')
+$flags = "-O3 -DNDEBUG -D_DLL -D_MT -Xclang --dependent-lib=msvcrt -ffile-prefix-map=`"$sourceDir/=`""
+cmake -S mpg123-1.33.6/ports/cmake -B build/mpg123-cmake -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_ASM_COMPILER=clang -DBUILD_SHARED_LIBS=OFF -DBUILD_LIBOUT123=OFF "-DCMAKE_C_FLAGS_RELEASE=$flags"
+cmake --build build/mpg123-cmake --target libmpg123 --parallel
 ```
-Output: `build/final/SuperLAME-1.1.1.exe` (a `superlame-mt.exe` copy is also
-written for the test scripts).
 
-The four engines are selected at runtime by CPUID (see `src/lame_dispatch.cpp`).
-NOTE: znver4/znver5 are built but **unverified** — they contain AVX-512 code that
-no Zen 4/5 host was available to execute during development; znver3 and the SSE2
-fallback are tested. On a non-AVX-512 CPU the auto-selector never picks them, and
-forcing one via `SUPERLAME_ENGINE=znver5` warns and falls back rather than
-crashing.
+## 4. Build the encoder and executable
 
-## CRT / linking notes
-- Everything uses the dynamic UCRT; static `libucrt.lib`/`libcmt.lib` are
-  excluded via `/nodefaultlib` to avoid CRT collisions with mpg123.
-- Extra system libs: `-lshlwapi -lshell32` (mpg123 path APIs, CommandLineToArgvW).
+```powershell
+$env:ROOT = '.'
+$env:MT = 'SuperLAME/src'
+bash SuperLAME/build/build_dispatch.sh
+bash SuperLAME/build/build_final.sh
+.\build\final\SuperLAME-1.1.2.exe --version
+```
 
-## Tests
-- `tests/regression.ps1` — 50-check validity / ST-vs-MT / engine-parity suite.
-- `tests/fuzz_input.ps1` — malformed WAV/AIFF/MP3/FLAC input fuzzing.
-- `tests/flac_conformance.ps1` — IETF CELLAR flac-test-files corpus.
-- `tests/odaq.ps1` — objective ST-vs-MT parity over the ODAQ reference corpus.
-- `tests/sqam.ps1`, `tests/scaling.ps1` — SQAM quality + core-scaling benchmarks.
+The first script builds the SSE2, Zen 3, Zen 4, and Zen 5 encoder libraries.
+The second links them with libmpg123 and the frontend. It also creates
+`build/final/superlame-mt.exe` for the test scripts. Check that the resource
+compiler reports success and that the executable's Windows file version is
+`1.1.2`.
 
-See docs/BUILD_PLAN.md for the full rationale and history.
+## 5. Run the tests
+
+Place `ffmpeg.exe` and `ffprobe.exe` in the directory containing the four
+source folders. To run the SQAM tests, place the 70 numbered EBU SQAM FLAC
+files in a `SQAM` subdirectory.
+
+```powershell
+$env:SUPERLAME_ROOT = (Get-Location).Path
+pwsh -NoProfile -File SuperLAME/tests/regression.ps1
+pwsh -NoProfile -File SuperLAME/tests/sqam.ps1
+```
+
+The regression suite checks command-line parsing, output protection, encoded
+frame counts, thread and engine comparisons, VBR mapping, tags, and decoding.
+The SQAM suite runs five encoding modes on each track and checks eight
+low-bitrate cases against single-thread frame counts.

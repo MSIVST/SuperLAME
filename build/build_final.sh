@@ -4,11 +4,11 @@
 #
 # Paths derive from $ROOT (holds superlame-mt/ sources, lame-r6531/, mpg123-*/,
 # r8brain/, and build/). Override by exporting ROOT. The frontend source dir is
-# $MT (defaults to $ROOT/superlame-mt).
+# $MT (defaults to the repository src directory).
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-MT="${MT:-$ROOT/superlame-mt}"
+MT="${MT:-$SCRIPT_DIR/../src}"
 LAMEINC="$ROOT/lame-r6531/include"
 MPG123LIB="$ROOT/build/mpg123-cmake/src/libmpg123/mpg123.lib"
 ZV5="$ROOT/build/dispatch/znver5/libmp3lame.a"
@@ -19,7 +19,7 @@ OUT="$ROOT/build/final"; mkdir -p "$OUT"
 
 MPG123INC="$ROOT/mpg123-1.33.6/src/include"
 CRT="-D_DLL -D_MT -Xclang --dependent-lib=msvcrt"
-# Frontend itself built at znver3 (it's not hot; the engines carry the DSP).
+# Use baseline x86-64 instructions in the frontend and dispatch code.
 R8BRAIN="$ROOT/r8brain"
 CXXFLAGS="-std=c++17 -O2 -march=x86-64 $CRT -I$MT -I$LAMEINC -I$MPG123INC -I$R8BRAIN -Wall -Wno-unused-parameter"
 
@@ -53,8 +53,8 @@ else
   echo "  [res] llvm-rc not found; building without icon"
 fi
 
-EXENAME="SuperLAME-1.1.1.exe"
-echo "=== Linking $EXENAME (both engines) ==="
+EXENAME="SuperLAME-1.1.2.exe"
+echo "=== Linking $EXENAME (four engines) ==="
 SYSLIBS="-lshlwapi -lshell32 -Xlinker /nodefaultlib:libucrt.lib -Xlinker /nodefaultlib:libcmt.lib"
 clang++ $CXXFLAGS "$OUT"/mp3frame.o "$OUT"/repacker.o "$OUT"/worker.o "$OUT"/main.o "$OUT"/lame_dispatch.o "$OUT"/dr_flac_impl.o $RESOBJ \
   "$ZV5" "$ZV4" "$L3V" "$LSSE" "$MPG123LIB" $SYSLIBS -o "$OUT/$EXENAME" 2>"$OUT/link.err" \

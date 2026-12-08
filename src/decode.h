@@ -40,7 +40,23 @@ inline bool DecodeMp3(const std::vector<unsigned char> &mp3,
     int ret = mpg123_decode(mh, mp3.data(), mp3.size(), out.data(), out.size(), &done);
     while (true) {
         if (ret == MPG123_NEW_FORMAT) {
-            mpg123_getformat(mh, &rate, &channels, &encoding);
+            long nextRate; int nextChannels;
+            if (mpg123_getformat(mh, &nextRate, &nextChannels, &encoding) != MPG123_OK ||
+                encoding != MPG123_ENC_SIGNED_16 ||
+                (haveFormat && (rate != nextRate || channels != nextChannels))) {
+                fprintf(stderr, "cannot decode all segments to one WAV format\n");
+                mpg123_delete(mh); return false;
+            }
+            if (!haveFormat) {
+                /* A WAV header describes all samples. Negotiate the first
+                 * segment's format for every later segment in a joined MP3. */
+                rate = nextRate; channels = nextChannels;
+                if (mpg123_format_none(mh) != MPG123_OK ||
+                    mpg123_format(mh, rate, channels, encoding) != MPG123_OK ||
+                    mpg123_param(mh, MPG123_FORCE_RATE, rate, 0) != MPG123_OK) {
+                    mpg123_delete(mh); return false;
+                }
+            }
             haveFormat = true;
         }
         if (done > 0) {
@@ -56,7 +72,7 @@ inline bool DecodeMp3(const std::vector<unsigned char> &mp3,
 
     mpg123_delete(mh);
 
-    if (!haveFormat || channels == 0) return false;
+    if (!haveFormat || pcm.empty() || (ret != MPG123_DONE && ret != MPG123_NEED_MORE)) return false;
     outRate = rate;
     outChannels = channels;
     return true;

@@ -149,6 +149,17 @@ $d = DiffRMS $o48 $ref48
 $val = if ($d -eq "-inf") { -999 } else { [double]$d }
 Check "44.1k->48k MT resample matches reference <= -50dB (got $d dB)" ($val -le -50)
 
+# A low bitrate would normally downsample. Forcing MPEG-1 must preserve
+# every PCM sample across worker boundaries, including the gapless tail.
+foreach ($threads in 1,8) {
+    $mp3 = "$work\forced44_t$threads.mp3"; $raw = "$work\forced44_t$threads.pcm"
+    $log = & $exe --quiet -b64 --resample 44.1 -t $threads $tone8 $mp3 2>&1
+    $encoded = $LASTEXITCODE -eq 0 -and "$log" -notmatch "re-encoding single-threaded"
+    & $ff -v error -i $mp3 -f s16le -y $raw 2>$null
+    Check "forced 44.1 kHz CBR64 t$threads preserves 352800 stereo samples" `
+        ($encoded -and $LASTEXITCODE -eq 0 -and (Get-Item $raw).Length -eq (352800 * 4))
+}
+
 Write-Host "`n=== H) Auto-rate decision honors channel count ===" -ForegroundColor Cyan
 # LAME keeps mono at 44.1 kHz at CBR 96 but downsamples stereo to 32 kHz; the
 # probe must see the real channel count (a defaulted-stereo probe downsampled
@@ -159,26 +170,50 @@ $om = "$work\rate_mono96.mp3"; $os = "$work\rate_stereo96.mp3"
 & $exe --quiet -t 8 -b 96 $wavs["complex"] $os 2>$null | Out-Null
 Check "mono   CBR96 keeps 44100 Hz (got $(OutRate $om))"        ((OutRate $om) -eq 44100)
 Check "stereo CBR96 downsamples to 32000 Hz (got $(OutRate $os))" ((OutRate $os) -eq 32000)
+$forcedMono = "$work\forced_mono96.mp3"
+& $exe --quiet -m m -b96 -t8 $tone8 $forcedMono 2>$null
+$encoded = $LASTEXITCODE -eq 0
+$channels = & $fp -v error -select_streams a:0 -show_entries stream=channels -of csv=p=0 $forcedMono
+Check "forced mono CBR96 keeps 44100 Hz from stereo input" ($encoded -and $channels -eq 1 -and (OutRate $forcedMono) -eq 44100)
 
 Write-Host "`n=== H2) Low-bitrate MT length matches single-thread ===" -ForegroundColor Cyan
 # Small MPEG-2/2.5 frames can omit LAME's initial Info tag. The MT seam must not
 # consume a real audio frame when that per-worker tag frame is absent. Compare
 # exact coded-frame counts: duration tolerances are too loose to catch one frame.
 # Affected: 8/16/32/48/56. Controls where the Info tag fits: 24/40/64.
+$seamInput = "$work\low_bitrate_seams.wav"
+# At 8 kHz one worker block lasts 9.216 seconds. Span multiple blocks.
+& $ff -v error -stream_loop 3 -i $wavs["complex"] -c:a pcm_s16le -y $seamInput
+if ($LASTEXITCODE -ne 0) { throw "Could not generate low-bitrate seam input" }
 foreach ($bitrate in @(8,16,24,32,40,48,56,64)) {
     $st = "$work\len_CBR${bitrate}_st.mp3"
     $mt = "$work\len_CBR${bitrate}_mt.mp3"
-    & $exe --quiet -t 1 -b $bitrate $wavs["complex"] $st 2>$null | Out-Null
+    & $exe --quiet -t 1 -b $bitrate $seamInput $st 2>$null | Out-Null
     $stExit = $LASTEXITCODE
-    & $exe --quiet -t 8 -b $bitrate $wavs["complex"] $mt 2>$null | Out-Null
+    $mtLog = & $exe --quiet -t 8 -b $bitrate $seamInput $mt 2>&1
     $mtExit = $LASTEXITCODE
     $stFrames = if (Test-Path $st) { FrameCount $st } else { 0 }
     $mtFrames = if (Test-Path $mt) { FrameCount $mt } else { 0 }
-    $ok = ($stExit -eq 0) -and ($mtExit -eq 0) -and ($stFrames -gt 0) -and ($mtFrames -eq $stFrames)
+    $ok = ($stExit -eq 0) -and ($mtExit -eq 0) -and ($stFrames -gt 128) -and ($mtFrames -eq $stFrames) -and ("$mtLog" -notmatch "re-encoding single-threaded")
     Check "CBR$bitrate`: MT frame count matches ST (ST=$stFrames, MT=$mtFrames)" $ok
 }
 
 Write-Host "`n=== I) --bench mode (null sink, dual clocks, repeat aggregate) ===" -ForegroundColor Cyan
+# FFprobe skips an Info/Xing metadata frame when present, and includes
+# audio emitted during flush. Exercise tagged and untagged output.
+foreach ($case in @(
+    @{rate=8; bitrate=16; version="2.5"; spf=576; threads=1},
+    @{rate=24; bitrate=64; version="2"; spf=576; threads=8},
+    @{rate=44.1; bitrate=128; version="1"; spf=1152; threads=8}
+)) {
+    $mp3 = "$work\bench_mpeg$($case.version).mp3"
+    $log = (& $exe --verbose --bench -b $case.bitrate --resample $case.rate -t $case.threads $tone8 $mp3 2>&1 | Out-String)
+    $encoded = $LASTEXITCODE -eq 0 -and $log -notmatch "re-encoding single-threaded"
+    $packets = [int](& $fp -v error -select_streams a:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 $mp3)
+    $ok = $encoded -and $LASTEXITCODE -eq 0 -and $packets -gt 0 -and $log -match "bench: frames=$packets\b"
+    Check "MPEG-$($case.version) reports its frame size and all $packets coded audio packets" `
+        ($ok -and $log.Contains("MPEG-$($case.version) Layer III") -and $log.Contains("Frame size: $($case.spf) samples"))
+}
 # Guardrail under test: every bench line must carry BOTH labeled clocks
 # (play/wall + play/cpu) -- never a bare per-core "x" (BENCHPLAN.md).
 $benchOut = "$work\bench_none.mp3"
@@ -207,6 +242,117 @@ Check "--bench=0 rejected (exit 1)" ($LASTEXITCODE -eq 1)
 # Pipe input: read stage must be labeled n/a (it would time the producer).
 $bp = (cmd /c "type `"$($wavs["complex"])`" | `"$exe`" --bench -b 128 -t 4 - 2>&1" | Out-String)
 Check "--bench from pipe: read labeled n/a (pipe)" ($bp -match "read=n/a \(pipe\)")
+
+Write-Host "`n=== J) foobar2000 VBR parameters ===" -ForegroundColor Cyan
+# Model the converter's two input forms with the same WAV bytes.
+$inputWav = $wavs["complex"]
+$pipeMp3 = "$work\foobar pipe.mp3"; $fileMp3 = "$work\foobar file.mp3"
+cmd /d /c "type `"$inputWav`" | `"$exe`" -V3 -q 4 - `"$pipeMp3`"" 2>$null
+$pipeExit = $LASTEXITCODE
+& $exe -V3 -q 4 $inputWav $fileMp3 2>$null
+Check "auto-thread -V3: pipe and temporary WAV produce the same decodable MP3" `
+    ($pipeExit -eq 0 -and $LASTEXITCODE -eq 0 -and (FrameCount $pipeMp3) -gt 0 -and
+     (Get-FileHash $pipeMp3).Hash -eq (Get-FileHash $fileMp3).Hash)
+
+$fraction = "$work\fraction.mp3"; $attached = "$work\fraction_attached.mp3"; $integer = "$work\integer.mp3"
+$log = cmd /d /c "type `"$inputWav`" | `"$exe`" -V 3.3 -q 4 -m j -t 10 - `"$fraction`" 2>&1"
+$fractionOk = $LASTEXITCODE -eq 0 -and "$log" -match 'VBR -V3\.3,'
+& $exe '-V3.3' -q 4 -m j -t 10 $inputWav $attached 2>$null
+$attachedOk = $LASTEXITCODE -eq 0
+& $exe -V3 -q 4 -m j -t 10 $inputWav $integer 2>$null
+Check "both forms of -V3.3 preserve the fraction in the encoded stream" `
+    ($fractionOk -and $attachedOk -and $LASTEXITCODE -eq 0 -and (FrameCount $fraction) -gt 0 -and
+     (Get-FileHash $fraction).Hash -eq (Get-FileHash $attached).Hash -and
+     (Get-FileHash $fraction).Hash -ne (Get-FileHash $integer).Hash)
+
+foreach ($bad in 'oops','3.3junk','-1','10','nan','inf') {
+    $log = & $exe --bench -V $bad $inputWav 2>&1
+    Check "invalid -V '$bad' gives a parameter error" ($LASTEXITCODE -eq 1 -and "$log" -match 'invalid -V quality')
+}
+
+Write-Host "=== K) Invalid settings and output protection ===" -ForegroundColor Cyan
+$dest = "$work\keep existing.bin"
+[IO.File]::WriteAllText($dest, 'existing destination')
+$keep = (Get-FileHash $dest).Hash
+foreach ($bad in @('-q4x','-q10','-q-1','-tj','-t1.5','-t99999999999','-mjoint','-mx',
+                    '-b128k','-b129','--abr 127x','--abr 321','--preset 128oops','--bench=3x',
+                    '--resample 44.1junk','--resample 44101','--resample -1','--resample nan',
+                    '-V0x1p1','--version --quieet','-b320 --resample 8','-b144 --resample 44.1',
+                    '--abr 20 --resample 44.1','--preset 200 --resample 24')) {
+    $opts = $bad.Split(' ')
+    & $exe @opts $inputWav $dest 2>$null | Out-Null
+    Check "reject '$bad' before writing" ($LASTEXITCODE -eq 1 -and (Get-FileHash $dest).Hash -eq $keep)
+}
+& $exe --quiet -t1 $inputWav $dest "$work\extra.mp3" 2>$null
+Check "extra filename leaves the second argument intact" ($LASTEXITCODE -eq 1 -and (Get-FileHash $dest).Hash -eq $keep)
+
+$source = "$work\same.wav"
+Copy-Item -LiteralPath $inputWav -Destination $source -Force
+$alias = "$work\same-link.wav"
+if (Test-Path -LiteralPath $alias) { Remove-Item -LiteralPath $alias }
+New-Item -ItemType HardLink -Path $alias -Target $source -ErrorAction Stop | Out-Null
+$original = (Get-FileHash $source).Hash
+foreach ($out in $source,$alias) {
+    & $exe --bench -t1 $source $out 2>$null
+    Check "bench-and-keep protects $(Split-Path -Leaf $out)" ($LASTEXITCODE -eq 1 -and (Get-FileHash $source).Hash -eq $original)
+}
+$mp3copy = "$work\same.mp3"
+Copy-Item -LiteralPath $fileMp3 -Destination $mp3copy -Force
+$original = (Get-FileHash $mp3copy).Hash
+& $exe --quiet --decode $mp3copy $mp3copy 2>$null
+Check "decode protects its MP3 input" ($LASTEXITCODE -eq 1 -and (Get-FileHash $mp3copy).Hash -eq $original)
+
+Write-Host "=== L) VBR mapping, cover selection and joined MP3 decoding ===" -ForegroundColor Cyan
+$low = "$work\vbr22.wav"
+& $ff -v error -i $inputWav -ar 22050 -ac 2 -c:a pcm_s16le -y $low
+if ($LASTEXITCODE) { throw "Could not generate VBR input" }
+$auto = "$work\mapped.mp3"; $forced = "$work\explicit.mp3"
+& $exe --quiet -t1 '-V3.3' $low $auto
+$ok = $LASTEXITCODE -eq 0
+# r6531 maps 3.3 to 2.01882339 on 22.05 kHz input. With this source the
+# automatic filter is at Nyquist in both configurations.
+& $exe --quiet -t1 '-V2.01882339' --resample 22.05 $low $forced
+Check "22.05 kHz automatic V3.3 uses LAME's mapped quality" ($ok -and $LASTEXITCODE -eq 0 -and (Get-FileHash $auto).Hash -eq (Get-FileHash $forced).Hash)
+& $exe --quiet -t1 '-V8.75' $low $auto
+$ok = $LASTEXITCODE -eq 0
+$bytes = [IO.File]::ReadAllBytes($auto)
+$lame = [Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(512,$bytes.Length)).IndexOf('LAME3.')
+Check "22.05 kHz automatic V8.75 keeps LAME's disabled low-pass" ($ok -and $lame -ge 0 -and $bytes[$lame + 10] -eq 0)
+
+$cover = "$work\large-cover.png"
+$art = [byte[]]::new(150KB)
+[byte[]]$magic = 137,80,78,71,13,10,26,10
+$magic.CopyTo($art,0)
+[IO.File]::WriteAllBytes($cover,$art)
+foreach ($flag in '--id3v1-only','--id3v2-only') {
+    & $exe --quiet -t1 --tt title --ti $cover $flag $inputWav $auto
+    $ok = $LASTEXITCODE -eq 0
+    $bytes = [IO.File]::ReadAllBytes($auto)
+    $v2 = [Text.Encoding]::ASCII.GetString($bytes,0,3) -eq 'ID3'
+    $v1 = [Text.Encoding]::ASCII.GetString($bytes,$bytes.Length-128,3) -eq 'TAG'
+    $hasArt = [Text.Encoding]::ASCII.GetString($bytes).Contains('APIC')
+    Check "$flag respected with a 150 KiB cover" ($ok -and $v1 -eq ($flag -eq '--id3v1-only') -and $v2 -eq !$v1 -and $hasArt -eq $v2)
+}
+
+$segments = foreach ($fmt in @(@(44100,2),@(22050,1))) {
+    $mp = "$work\segment-$($fmt[0]).mp3"
+    & $ff -v error -i $inputWav -t 2 -ar $fmt[0] -ac $fmt[1] -c:a libmp3lame -write_xing 0 -id3v2_version 0 -y $mp
+    if ($LASTEXITCODE) { throw "Could not generate joined MP3 segment" }
+    & $exe --quiet --decode $mp "$mp.wav"
+    if ($LASTEXITCODE) { throw "Could not decode individual MP3 segment" }
+    @{mp=$mp; rate=$fmt[0]; channels=$fmt[1]; frames=((Get-Item "$mp.wav").Length-44)/(2*$fmt[1])}
+}
+foreach ($i in 0,1) {
+    $first=$segments[$i]; $second=$segments[1-$i]
+    $joined="$work\joined.mp3"; $decoded="$work\joined.wav"
+    [IO.File]::WriteAllBytes($joined, ([IO.File]::ReadAllBytes($first.mp) + [IO.File]::ReadAllBytes($second.mp)))
+    & $exe --quiet --decode $joined $decoded
+    $ok = $LASTEXITCODE -eq 0
+    $bytes = [IO.File]::ReadAllBytes($decoded)
+    $expected = $first.frames + $second.frames * $first.rate / $second.rate
+    $actual = ($bytes.Length - 44) / (2 * $first.channels)
+    Check "joined MP3 keeps $($first.rate) Hz/$($first.channels) ch and both durations" ($ok -and [BitConverter]::ToInt32($bytes,24) -eq $first.rate -and [BitConverter]::ToInt16($bytes,22) -eq $first.channels -and [Math]::Abs($actual-$expected) -le 1)
+}
 
 Write-Host "`n========================================" -ForegroundColor Cyan
 Write-Host ("RESULT: $pass passed, $fail failed") -ForegroundColor $(if ($fail -eq 0) {"Green"} else {"Red"})

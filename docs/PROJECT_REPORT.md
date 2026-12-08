@@ -241,7 +241,7 @@ misleading scaling timings. Use a large first-touch input (e.g. a 440 MB album).
 - **Repacker desync on dense material** (pre-1.0): the 2018 SuperFast snapshot
   predated the BoCA "bit reservoir bigger than a frame" fix (2019). Ported the
   full set of BoCA repacker fixes. Validated against 2 independent real triggers
-  (GYBE VBR + SQAM #41 CBR); short synthetic fuzz did NOT reproduce it — needs
+  (long-form VBR input + SQAM #41 CBR); short synthetic fuzz did NOT reproduce it — needs
   real dense/transient audio.
 - **MT dropped ~6.6% of audio when downsampling** (fixed 1.0.1): the r8brain
   pre-resample was skipped for VBR, letting LAME's internal per-frame resampler
@@ -317,26 +317,10 @@ Version lives in 3 places (bump together): `SUPERLAME_VERSION` in `main.cpp`,
   all media/test corpora. `.gitignore` excludes third-party trees, media, and
   build outputs.
 
-### Local build environment (the original dev box)
-- Host: **AMD Ryzen 7 5800X3D** (Zen 3, family 0x19 model 0x21, 16 logical cores,
-  **no AVX-512**) → auto-selects the `znver3` engine; that's the tested path.
-- clang **21.1.6**, target `x86_64-unknown-windows-msvc`. Windows 11.
-- The parent workspace holds the fetched deps
-  (`lame-r6531/`, `mpg123-1.33.6/`, `r8brain/`, `dr_flac/`), the build tree
-  (`build/`), and the repo checkout (`SuperLAME/`).
-- `build/` was cleaned to ~1.2 GB; keepers are `dispatch/` (4 engine `.a` libs),
-  `final/` (binary), `mpg123-cmake/` (built `mpg123.lib`), `phase4-znver3/`
-  (`config.h`), `release/` (the v1.0.1 package). Everything else there is
-  regenerable scratch.
-- `gh` CLI is authenticated as **MSIVST**.
+### Build and test
 
-### To reproduce a full build from a clean machine
-1. Install clang/LLVM 21, CMake, NASM.
-2. Fetch LAME r6531, mpg123, r8brain next to a checkout of this repo (see
-   `docs/BUILDING.md`); apply the `patches/` to LAME.
-3. Build mpg123's static lib (CMake port, with the path-map + dynamic-CRT flags).
-4. `bash build/build_dispatch.sh && bash build/build_final.sh`.
-5. `pwsh tests/regression.ps1` — expect 28/28.
+Follow the versioned instructions in [BUILDING.md](BUILDING.md) to compile the
+dependencies, build the executable, and run the release tests.
 
 ### If you can't verify znver4/znver5
 That's expected — flag it honestly (as the README does). On a real Zen 4/5 box,

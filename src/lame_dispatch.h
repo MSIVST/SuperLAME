@@ -29,6 +29,9 @@ struct LameEngine {
     int    (*set_VBR)(lame_global_flags *, vbr_mode);
     int    (*set_VBR_mean_bitrate_kbps)(lame_global_flags *, int);
     int    (*set_VBR_quality)(lame_global_flags *, float);
+    float  (*get_VBR_quality)(const lame_global_flags *);
+    int    (*get_lowpassfreq)(const lame_global_flags *);
+    int    (*set_lowpassfreq)(lame_global_flags *, int);
     int    (*init_params)(lame_global_flags *);
     int    (*get_framesize)(const lame_global_flags *);
     int    (*encode_buffer_interleaved)(lame_global_flags *, short[], int, unsigned char *, int);
