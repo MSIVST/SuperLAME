@@ -9,9 +9,9 @@ source URLs.
 
   File                              Component      License
   --------------------------------  -------------  ------------------------
-  LAME-COPYING-LGPLv2.txt           LAME           GNU LGPL v2
-  LAME-LICENSE-note.txt             LAME           (usage note from LAME)
-  mpg123-COPYING-LGPLv2.1.txt       mpg123         GNU LGPL v2.1
+  LAME-COPYING-LGPLv2.txt           LAME 4.1       GNU LGPL v2
+  LAME-LICENSE-note.txt             LAME 4.1       (usage note from LAME)
+  mpg123-COPYING-LGPLv2.1.txt       mpg123 1.34.1  GNU LGPL v2.1
   r8brain-LICENSE-MIT.txt           r8brain-free   MIT
   dr_flac-LICENSE.txt               dr_flac        Public Domain / MIT-0
   (../LICENSE = GNU GPL v2)         SuperFast*     GPL v2+  -> governs the whole
@@ -23,12 +23,12 @@ source URLs.
 
 Project homepages
 -----------------
-  LAME              https://lame.sourceforge.io/
-  mpg123            https://www.mpg123.de/
+  LAME 4.1          https://lame.sourceforge.io/
+  mpg123 1.34.1     https://www.mpg123.de/
   r8brain-free-src  https://github.com/avaneev/r8brain-free-src
   dr_flac (dr_libs) https://github.com/mackron/dr_libs
   fre:ac / SuperFast https://www.freac.org/  |  https://github.com/enzo1982/BoCA
-  LAME bug #516     https://sourceforge.net/p/lame/bugs/516/
+  FLAME (CBR option) https://github.com/marcoarment/flame
 
 Source availability
 -------------------

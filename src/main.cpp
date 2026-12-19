@@ -25,6 +25,10 @@
 #include <cstdint>
 #include <cmath>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <algorithm>
 #include <chrono>
 #include <ctime>
@@ -237,6 +241,13 @@ static int CountAudioFrames(const std::vector<unsigned char> &d) {
 static uint32_t rd32(const u8 *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t) p[3] << 24); }
 static uint16_t rd16(const u8 *p) { return p[0] | (p[1] << 8); }
 
+static uint64_t rd64(const u8 *p) { return rd32(p) | ((uint64_t) rd32(p + 4) << 32); }
+
+static bool Wave64Id(const u8 *p, const char *id) {
+    static const u8 tail[] = {0xf3,0xac,0xd3,0x11,0x8c,0xd1,0x00,0xc0,0x4f,0x8e,0xdb,0x8a};
+    return !memcmp(p, id, 4) && !memcmp(p + 4, tail, sizeof tail);
+}
+
 /* Identify an image by magic bytes. Returns "image/jpeg" / "image/png" for the
  * two formats MP3 players actually render as APIC cover art, or nullptr for
  * anything else (WebP/JXL/GIF/BMP/...) which we deliberately refuse rather than
@@ -265,6 +276,21 @@ static int      g_flacThreads = 1;      /* set before ReadWav; MT decode width *
 static bool     g_flacQuiet   = false;
 static FlacMeta g_flacMeta;             /* embedded tags + front-cover art */
 static bool     g_inputWasFlac = false; /* true if the last ReadWav decoded FLAC */
+
+/* LAME 4.1 refuses a float sample that is NaN, infinite, or more than 4096
+ * times full scale (its MAX_INPUT_SCALE), but only once encoding reaches it.
+ * Float input is screened here, with 4.1's message, so such a file is refused
+ * before anything is encoded. */
+static bool FloatSamplesEncodable(const std::vector<float> &s) {
+    for (float v : s) {
+        if (!std::isfinite(v) || v > 4096.0f || v < -4096.0f) {
+            fprintf(stderr, "the input holds a sample that is not a number, is infinite, "
+                            "or is more than 4096 times full scale\n");
+            return false;
+        }
+    }
+    return true;
+}
 
 /* WAV reader accepting 8/16/24/32-bit integer PCM and 32/64-bit IEEE float,
  * including WAVE_FORMAT_EXTENSIBLE, any sample rate, mono or stereo. Everything
@@ -311,36 +337,73 @@ static bool ReadWav(const char *path, WavData &w, FileIdentity &source) {
         return ok;
     }
 
-    if (sz < 44 || memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "WAVE", 4) != 0) {
-        fprintf(stderr, "input is not a WAV or AIFF file\n"); return false;
+    const u8 *base = buf.data();
+    const bool w64 = sz >= 40 && !memcmp(base, "riff\x2e\x91\xcf\x11\xa5\xd6\x28\xdb\x04\xc1\x00\x00", 16)
+                     && Wave64Id(base + 24, "wave");
+    const bool rf64 = sz >= 12 && (!memcmp(base, "RF64", 4) || !memcmp(base, "BW64", 4));
+    if (!w64 && (sz < 12 || (!rf64 && memcmp(base, "RIFF", 4)) || memcmp(base + 8, "WAVE", 4))) {
+        fprintf(stderr, "expected WAV, RF64, BW64, Wave64, AIFF or FLAC input\n"); return false;
     }
 
-    int  fmtTag = 0, bits = 0;
+    int fmtTag = 0, bits = 0;
     bool isFloat = false, haveFmt = false;
+    uint64_t usz = buf.size(), p = w64 ? 40 : 12;
+    uint64_t dataSize = 0;
+    uint32_t entries = 0, nextEntry = 0;
+    auto invalid = []() { fprintf(stderr, "truncated or invalid WAV container\n"); return false; };
+    if (rf64) {
+        // ds64 precedes all chunks whose sizes may need a 64-bit override.
+        if (usz < 48 || memcmp(base + 12, "ds64", 4)) return invalid();
+        uint64_t len = rd32(base + 16);
+        entries = rd32(base + 44);
+        if (len < 28 || len > usz - 20 || entries > (len - 28) / 12) return invalid();
+        dataSize = rd64(base + 28);
+        p = 20 + len + (len & 1);
+    }
+    uint64_t extent = w64 ? rd64(base + 16) : rf64 ? rd64(base + 20) : rd32(base + 4);
+    // Unseekable RIFF writers cannot backfill the file and data sizes.
+    if (w64 || rf64 || (extent && extent != UINT32_MAX)) {
+        uint64_t prefix = w64 ? 0 : 8;
+        if (extent > usz - prefix) return invalid();
+        usz = extent + prefix;
+    }
 
-    uint64_t usz = buf.size();
-    uint64_t p = 12;
-    while (p + 8 <= usz) {
-        const u8 *ck = buf.data() + p;
-        uint64_t cksz = rd32(ck + 4);
-        uint64_t body = p + 8;
-        uint64_t avail = usz - body;
-        if (cksz > avail) cksz = avail;              /* clamp lying chunk size */
-
-        if (memcmp(ck, "fmt ", 4) == 0) {
+    const unsigned header = w64 ? 24 : 8;
+    while (p + header <= usz) {
+        const u8 *ck = base + p;
+        const bool data = w64 ? Wave64Id(ck, "data") : !memcmp(ck, "data", 4);
+        uint64_t cksz = w64 ? rd64(ck + 16) : rd32(ck + 4);
+        uint64_t body = p + header;
+        if (w64) {
+            if (cksz < header) return invalid();
+            cksz -= header;
+        } else if (rf64 && cksz == UINT32_MAX) {
+            if (data) cksz = dataSize;
+            else {
+                if (nextEntry >= entries) return invalid();
+                const u8 *entry = base + 48 + 12ULL * nextEntry++;
+                if (memcmp(entry, ck, 4)) return invalid();
+                cksz = rd64(entry + 4);
+            }
+        } else if (!rf64 && data && (cksz == UINT32_MAX || (!cksz && !extent))) {
+            cksz = usz - body;
+        }
+        if (cksz > usz - body) return invalid();
+        const u8 *payload = base + body;
+        if (w64 ? Wave64Id(ck, "fmt ") : !memcmp(ck, "fmt ", 4)) {
             if (cksz < 16) { fprintf(stderr, "WAV: short fmt chunk\n"); return false; }
-            fmtTag     = rd16(ck + 8);
-            w.channels = rd16(ck + 8 + 2);
-            w.rate     = rd32(ck + 8 + 4);
-            bits       = rd16(ck + 8 + 14);
+            fmtTag     = rd16(payload);
+            w.channels = rd16(payload + 2);
+            w.rate     = rd32(payload + 4);
+            bits       = rd16(payload + 14);
             /* WAVE_FORMAT_EXTENSIBLE: real format is the SubFormat GUID's first
              * 2 bytes (at fmt+24); only read it if the chunk is that long. */
-            if (fmtTag == 0xFFFE && cksz >= 26) fmtTag = rd16(ck + 8 + 24);
+            if (fmtTag == 0xFFFE && cksz >= 26) fmtTag = rd16(payload + 24);
             isFloat = (fmtTag == 3);
             haveFmt = true;
             w.bits  = bits;
 
-        } else if (memcmp(ck, "data", 4) == 0) {
+        } else if (data) {
             if (!haveFmt) { fprintf(stderr, "WAV has no fmt chunk\n"); return false; }
             if (fmtTag != 1 && fmtTag != 3) {
                 fprintf(stderr, "unsupported WAV encoding (format tag %d); only PCM and IEEE float\n", fmtTag);
@@ -355,11 +418,15 @@ static bool ReadWav(const char *path, WavData &w, FileIdentity &source) {
                 return false;
             }
 
-            const u8 *d = ck + 8;
-            size_t dataBytes = (size_t) cksz;        /* already clamped to avail */
+            const u8 *d = payload;
+            size_t dataBytes = (size_t) cksz;
             int bytesPerSample = bits / 8;
             if (bytesPerSample < 1) { fprintf(stderr, "bad bit depth %d\n", bits); return false; }
+            if (dataBytes % (bytesPerSample * w.channels)) return invalid();
             size_t nSamples = dataBytes / bytesPerSample;
+            if (nSamples > INT_MAX) {
+                fprintf(stderr, "too many input samples; split the file into shorter pieces\n"); return false;
+            }
 
             /* 8 and 16-bit sources fit losslessly in 16-bit shorts -> short path,
              * which stays byte-for-byte identical to the original reader/encoder.
@@ -398,12 +465,12 @@ static bool ReadWav(const char *path, WavData &w, FileIdentity &source) {
                     fprintf(stderr, "unsupported WAV: %d-bit %s\n", bits, isFloat ? "float" : "PCM");
                     return false;
                 }
+                if (isFloat && !FloatSamplesEncodable(w.samplesF)) return false;
             }
             return true;
         }
-        uint64_t adv = 8 + cksz + (cksz & 1);
-        if (adv < 8) break;                          /* overflow paranoia */
-        p += adv;
+        const unsigned mask = w64 ? 7 : 1;
+        p = body + ((cksz + mask) & ~(uint64_t) mask);
     }
     fprintf(stderr, "no data chunk\n");
     return false;
@@ -480,12 +547,55 @@ static bool ReadAiff(const std::vector<u8> &buf, WavData &w) {
 }
 
 /* --------------------------- Encoder orchestrator ---------------------- */
+/* Seam statistics of the last EncodeAudio(), for --bench: how many seam
+ * re-encodes the repacker needed, and how long the dispatching thread waited
+ * on repacking (full queue, or the final drain) instead of feeding workers. */
+struct SeamStats { int reencodes = 0; double dispatchWait = 0; };
+static SeamStats g_seamStats;
+
+/* A LAME encode or flush call failed (negative result). It ends the encode:
+ * nothing is written. The messages are LAME 4.1's frontend's. */
+struct LameEncodeError { int code; };
+static const char *LameEncodeErrorText(int code) {
+    switch (code) {
+    case -1:                 return "the output buffer is too small";
+    case -2:                 return "the encoder is out of memory";
+    case -3:                 return "the encoder is not set up";
+    case -4:                 return "the psychoacoustic model failed";
+    case LAME_BADINPUTDATA:  return "the input holds a sample that is not a number, is infinite, "
+                                    "or is more than 4096 times full scale";
+    case LAME_INTERNALERROR: return "the encoder could not fit a frame into its bits";
+    default:                 return "the encoder failed";
+    }
+}
+
 class SuperEncoder {
     EncoderConfig             config;
     MemDriver                *driver;
     std::vector<std::unique_ptr<SuperWorker>> workers;
     std::vector<bool>         workerResultsSeen;
     SuperRepacker            *repacker = nullptr;
+
+    /* Repacking runs off the dispatching thread. Finished blocks wait in
+     * `queue` in stream order; the repack thread splices them onto the stream
+     * and runs any seam re-encode on the repair worker, so the dispatcher keeps
+     * the workers fed meanwhile. (A re-encode on the dispatching thread held up
+     * all dispatch: a third of the wall time on a loud album at 320 kbps.) */
+    struct BlockResult {
+        std::vector<unsigned char> samples, packets;
+        std::vector<int>           sizes;
+        bool first = false, final = false, noInfoSlot = false;
+    };
+    std::unique_ptr<SuperWorker>              repairWorker;
+    bool                                      repairPrimed = false;   // repack thread only
+    std::deque<std::unique_ptr<BlockResult>>  queue;   // collected, not yet repacked
+    std::vector<std::unique_ptr<BlockResult>> spare;   // repacked; buffers kept for reuse
+    size_t                    maxQueued   = 0;
+    bool                      queueClosed = false;
+    std::exception_ptr        repackError;
+    std::mutex                queueMutex;
+    std::condition_variable   queueCV;
+    std::thread               repackThread;
 
     int   frameSize    = 0;
     int   blockSize    = 128;
@@ -496,10 +606,13 @@ class SuperEncoder {
     int   sampleBytes = 2;                    // 2 (short) or 4 (float) per sample
     std::vector<unsigned char> samplesBuffer; // raw interleaved samples
 
-    int  ProcessPackets(const std::vector<unsigned char> &data, const std::vector<int> &chunkSizes,
+    void ProcessPackets(const std::vector<unsigned char> &data, const std::vector<int> &chunkSizes,
                         bool first, int skipFrames, int &processed, bool &complete);
-    int  ProcessResults(SuperWorker *worker, int workerIndex, bool first);
-    int  EncodeFrames(bool flush);
+    void ProcessResults(BlockResult &result);
+    void CollectResults(SuperWorker *worker, int workerIndex, bool first);
+    void RepackLoop();
+    void CloseQueue();
+    void EncodeFrames(bool flush);
 
 public:
     SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThreads);
@@ -521,13 +634,121 @@ SuperEncoder::SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThre
     overlap = numThreads == 1 ? 0 : 4 * 1152 / frameSize;
     workerResultsSeen.resize(workers.size(), false);
     for (auto &w : workers) w->Start();
+    if (numThreads > 1) {
+        repairWorker = std::make_unique<SuperWorker>(config, true);
+        repairWorker->Start();
+#ifdef _WIN32
+        /* Seam repair is the one serial step: let it run ahead of the workers
+         * for CPU time, so a burst of repairs does not hold up the encode. */
+        SetThreadPriority((HANDLE) repairWorker->NativeHandle(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+    }
+    /* Room for the blocks finished while seams are repaired. A burst of repairs
+     * on loud material left the repack thread ~9 blocks per worker behind (a
+     * 44-minute album at 320 kbps, 16 threads). A queued block keeps its input
+     * for a possible re-encode, so the total is also capped at about 256 MB. */
+    size_t blockBytes = (size_t) blockSize * frameSize * config.channels * sampleBytes;
+    maxQueued = std::max(workers.size(), std::min(12 * workers.size(), ((size_t) 256 << 20) / blockBytes));
 
     repacker = new SuperRepacker(driver);
     repacker->EnableRateControl(8000, 320000);
+    if (numThreads > 1) {
+        try {
+            repackThread = std::thread(&SuperEncoder::RepackLoop, this);
+        } catch (...) {
+            delete repacker;
+            repacker = nullptr;
+            throw;
+        }
+    }
 }
 
 SuperEncoder::~SuperEncoder() {
+    CloseQueue();   /* stops the repack thread if Finish() did not */
     delete repacker;
+}
+
+void SuperEncoder::CloseQueue() {
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        queueClosed = true;
+    }
+    queueCV.notify_all();
+    if (repackThread.joinable()) repackThread.join();
+}
+
+/* Dispatching thread: take a worker's finished block and queue it for the
+ * repack thread, waiting only while the queue is full. */
+void SuperEncoder::CollectResults(SuperWorker *worker, int workerIndex, bool first) {
+    if (worker->LameError()) throw LameEncodeError{ worker->LameError() };
+    if (workers.size() == 1) {
+        /* One worker: no seams to repair, so write the block out here. Handing
+         * it to a repack thread made single-threaded encodes ~10% slower. */
+        int  processed = 0;
+        bool complete  = false;
+        ProcessPackets(worker->GetPackets(), worker->GetPacketSizes(), first, 0, processed, complete);
+        return;
+    }
+
+    std::unique_ptr<BlockResult> result;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (!spare.empty()) { result = std::move(spare.back()); spare.pop_back(); }
+    }
+    if (!result) result = std::make_unique<BlockResult>();
+
+    result->first = first;
+    result->final = worker->IsFinalResult();
+
+    /* Every worker normally starts with a dummy Info frame, which is included
+     * in the overlap skipped at its first seam. At small MPEG-2/2.5 CBR frame
+     * sizes the tag does not fit and LAME omits it; skipping the full overlap
+     * then drops one real audio frame per additional worker. Query the actual
+     * worker tag instead of duplicating LAME's frame-size rules. */
+    result->noInfoSlot = false;
+    if (!first && !workerResultsSeen[workerIndex]) {
+        std::vector<unsigned char> tag;
+        worker->GetInfoTag(tag);
+        result->noInfoSlot = tag.empty();
+    }
+    workerResultsSeen[workerIndex] = true;
+    worker->TakeResults(result->samples, result->packets, result->sizes);
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(queueMutex);
+    queueCV.wait(lock, [this] { return queue.size() < maxQueued || repackError; });
+    g_seamStats.dispatchWait += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (repackError) std::rethrow_exception(repackError);
+    queue.push_back(std::move(result));
+    lock.unlock();
+    queueCV.notify_all();
+}
+
+/* Repack thread: splice queued blocks onto the stream, in order. */
+void SuperEncoder::RepackLoop() {
+    try {
+        for (;;) {
+            std::unique_ptr<BlockResult> result;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                queueCV.wait(lock, [this] { return !queue.empty() || queueClosed; });
+                if (queue.empty()) return;
+                result = std::move(queue.front());
+                queue.pop_front();
+            }
+            queueCV.notify_all();   /* room for the dispatcher */
+            ProcessResults(*result);
+            std::lock_guard<std::mutex> lock(queueMutex);
+            spare.push_back(std::move(result));
+        }
+    } catch (...) {
+        /* Hand the failure (out of memory, say) to the dispatching thread. */
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            repackError = std::current_exception();
+        }
+        queueCV.notify_all();
+    }
 }
 
 void SuperEncoder::WriteData(const void *data, int numSamples) {
@@ -538,10 +759,9 @@ void SuperEncoder::WriteData(const void *data, int numSamples) {
     EncodeFrames(false);
 }
 
-int SuperEncoder::EncodeFrames(bool flush) {
+void SuperEncoder::EncodeFrames(bool flush) {
     int framesToProcess = blockSize;
     int framesProcessed = 0;
-    int dataLength      = 0;
     int samplesPerFrame = frameSize * config.channels;
     int bufSamples      = (int) (samplesBuffer.size() / sampleBytes);
 
@@ -561,14 +781,14 @@ int SuperEncoder::EncodeFrames(bool flush) {
             w0->WaitUntilReady();
             w0->Lock();
             if (w0->GetPacketSizes().size() != 0)
-                dataLength += ProcessResults(w0, workerIndex, nextWorker == (int) workers.size());
+                CollectResults(w0, workerIndex, nextWorker == (int) workers.size());
             w0->Encode(samplesBuffer.data(), 0, bufSamples, true);
             w0->Release();
             nextWorker++;
             samplesBuffer.clear();
             /* fall through to the drain loop below */
         } else {
-            return 0;   /* not flushing yet: keep buffering until we have a frame */
+            return;   /* not flushing yet: keep buffering until we have a frame */
         }
     } else
     while (bufSamples - framesProcessed * samplesPerFrame >= samplesPerFrame * framesToProcess) {
@@ -579,7 +799,7 @@ int SuperEncoder::EncodeFrames(bool flush) {
 
         workerToUse->Lock();
         if (workerToUse->GetPacketSizes().size() != 0)
-            dataLength += ProcessResults(workerToUse, workerIndex, nextWorker == (int) workers.size());
+            CollectResults(workerToUse, workerIndex, nextWorker == (int) workers.size());
 
         workerToUse->Encode(samplesBuffer.data(), framesProcessed * samplesPerFrame,
                             flush ? bufSamples : samplesPerFrame * framesToProcess, flush);
@@ -596,7 +816,7 @@ int SuperEncoder::EncodeFrames(bool flush) {
             samplesBuffer.size() - processedBytes);
     samplesBuffer.resize(samplesBuffer.size() - processedBytes);
 
-    if (!flush) return dataLength;
+    if (!flush) return;
 
     /* Drain remaining workers. */
     for (int i = 0; i < (int) workers.size(); i++) {
@@ -605,72 +825,93 @@ int SuperEncoder::EncodeFrames(bool flush) {
         workerToUse->WaitUntilReady();
         workerToUse->Lock();
         if (workerToUse->GetPacketSizes().size() != 0)
-            dataLength += ProcessResults(workerToUse, workerIndex, nextWorker == (int) workers.size());
+            CollectResults(workerToUse, workerIndex, nextWorker == (int) workers.size());
         workerToUse->Release();
         nextWorker++;
     }
 
+    /* Let the repack thread splice everything collected, then stop it. A
+     * backlog of seam repairs left at the end is waiting on repair, too. */
+    auto t0 = std::chrono::steady_clock::now();
+    CloseQueue();
+    g_seamStats.dispatchWait += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (repackError) std::rethrow_exception(repackError);
     repacker->Flush();
-    return dataLength;
 }
 
-int SuperEncoder::ProcessResults(SuperWorker *worker, int workerIndex, bool first) {
+/* Repack thread: splice one block onto the stream. */
+void SuperEncoder::ProcessResults(BlockResult &result) {
     int  processed = 0;
     bool complete  = false;
 
-    if (workers.size() == 1) {
-        int dataLength = ProcessPackets(worker->GetPackets(), worker->GetPacketSizes(), first, 0,
-                                        processed, complete);
-        workerResultsSeen[workerIndex] = true;
-        return dataLength;
-    }
-
-    /* Every worker normally starts with a dummy Info frame, which is included
-     * in the overlap skipped at its first seam. At small MPEG-2/2.5 CBR frame
-     * sizes the tag does not fit and LAME omits it; skipping the full overlap
-     * then drops one real audio frame per additional worker. Query the actual
-     * worker tag instead of duplicating LAME's frame-size rules. */
-    bool firstResultWithoutInfo = false;
-    if (!first && !workerResultsSeen[workerIndex]) {
-        std::vector<unsigned char> tag;
-        worker->GetInfoTag(tag);
-        firstResultWithoutInfo = tag.empty();
-    }
-
-    int dataLength = 0;
-    /* The no-Info correction remains valid across a zero-progress retry only
-     * for a final-flush result. A no-gap retry is continuation output even
-     * when the rejected result wrote none; any progress also ends the seam. */
-    bool advanced = false;
+    /* The no-Info correction is for a worker's first block only: a re-encode
+     * is continuation output. */
+    int  seamOverlap = overlap;   /* reduced below if re-encodes keep failing */
     bool retry = false;
+    const std::vector<unsigned char> *packets = &result.packets;
+    const std::vector<int>           *sizes   = &result.sizes;
     for (int round = 0; !complete; round++) {
-        bool missingInfoSlot = firstResultWithoutInfo &&
-                               (!retry || (!advanced && worker->IsFinalResult()));
-        int skipFrames = std::max(0, overlap - (missingInfoSlot ? 1 : 0));
-        dataLength += ProcessPackets(worker->GetPackets(), worker->GetPacketSizes(), first, skipFrames,
-                                     processed, complete);
+        bool missingInfoSlot = result.noInfoSlot && !retry;
+        int skipFrames = std::max(0, seamOverlap - (missingInfoSlot ? 1 : 0));
+        ProcessPackets(*packets, *sizes, result.first, skipFrames, processed, complete);
 
-        if (round & 4 && overlap > 0) { round = 0; overlap--; processed++; }
-        if (processed > 0) advanced = true;
+        /* At full warm-up, retry with 0 to 3 dummy frames, which shift the bit
+         * counts a little. Then give up warm-up, trying each length once: more
+         * dummies there do not bring the output closer to the source overall,
+         * and each retry costs a block. */
+        if ((round & 4 || (retry && seamOverlap < overlap)) && seamOverlap > 0) { round = 0; seamOverlap--; processed++; }
         if (!complete) {
+            /* The block's own worker has moved on: re-encode on the repair worker. */
+            if (!retry) {
+                if (!repairPrimed) {
+                    /* A fresh LAME encoder holds a shorter delay buffer and emits
+                     * the Info frame first, so its first re-encode would come out
+                     * one frame short. One discarded block brings it to the state
+                     * of a worker that has finished a block, as ReEncode expects. */
+                    std::vector<unsigned char> silence((size_t) blockSize * frameSize * config.channels * sampleBytes, 0);
+                    repairWorker->Encode(silence.data(), 0, (int) (silence.size() / sampleBytes), false);
+                    repairPrimed = true;
+                }
+                repairWorker->WaitUntilReady();
+                repairWorker->LoadBlock(result.samples);
+            }
             retry = true;
-            worker->ReEncode(processed, round);
+            repairWorker->Lock();
+            /* Fewer frames of warm-up restart the bit reservoir closer to the
+             * splice, but the encoder still hears all `overlap` frames before it:
+             * the ones taken from the warm-up come first as lead-in. Without
+             * them, the spliced frame could get a block type that cannot follow
+             * the stream's last granule, or carry the end of the dummy signal. */
+            repairWorker->ReEncode(processed, round, overlap - seamOverlap);
+            repairWorker->Release();
+            if (repairWorker->LameError()) throw LameEncodeError{ repairWorker->LameError() };
+            packets = &repairWorker->GetPackets();
+            sizes   = &repairWorker->GetPacketSizes();
+            g_seamStats.reencodes++;
         }
     }
-    workerResultsSeen[workerIndex] = true;
-    overlap = 4 * 1152 / frameSize;
-    return dataLength;
+
+    /* A re-encoded last block still lacks its final partial frame and LAME's
+     * end-of-file flush. They follow a reservoir restart, so they always fit. */
+    if (retry && result.final) {
+        repairWorker->Lock();
+        repairWorker->FinishBlock();
+        repairWorker->Release();
+        if (repairWorker->LameError()) throw LameEncodeError{ repairWorker->LameError() };
+        ProcessPackets(repairWorker->GetPackets(), repairWorker->GetPacketSizes(), false, 0, processed, complete);
+        if (!complete) throw LameEncodeError{ LAME_INTERNALERROR };
+    }
 }
 
-int SuperEncoder::ProcessPackets(const std::vector<unsigned char> &data, const std::vector<int> &chunkSizes,
-                                 bool first, int skipFrames, int &processed, bool &complete) {
-    if (workers.size() == 1) return driver->WriteData(data.data(), (int) data.size());
+void SuperEncoder::ProcessPackets(const std::vector<unsigned char> &data, const std::vector<int> &chunkSizes,
+                                  bool first, int skipFrames, int &processed, bool &complete) {
+    if (workers.size() == 1) { driver->WriteData(data.data(), (int) data.size()); return; }
 
     std::vector<unsigned char> packets;
     std::vector<int>           packetSizes;
     repacker->UnpackFrames(data, packets, packetSizes);
 
-    int offset = 0, dataLength = 0;
+    int offset = 0;
     if (!first) for (int i = 0; i < skipFrames; i++) offset += packetSizes[i];
 
     processed = 0;
@@ -680,15 +921,13 @@ int SuperEncoder::ProcessPackets(const std::vector<unsigned char> &data, const s
         if (i < skipFrames && !first) continue;
         if (packetSizes[i] == 0)   continue;
 
-        if (!repacker->WriteFrame(packets.data() + offset, packetSizes[i])) return dataLength;
+        if (!repacker->WriteFrame(packets.data() + offset, packetSizes[i])) return;
 
         processed++;
-        offset     += packetSizes[i];
-        dataLength += packetSizes[i];
+        offset += packetSizes[i];
     }
 
     complete = true;
-    return dataLength;
 }
 
 void SuperEncoder::Finish() {
@@ -708,6 +947,7 @@ void SuperEncoder::Finish() {
 
 static bool EncodeAudio(const EncoderConfig &cfg, MemDriver &output, const WavData &wav,
                         int &threads, bool autoThreads) {
+    g_seamStats = SeamStats();
     std::unique_ptr<SuperEncoder> encoder;
     while (!encoder) {
         try {
@@ -722,8 +962,13 @@ static bool EncodeAudio(const EncoderConfig &cfg, MemDriver &output, const WavDa
             threads = reduced;
         }
     }
-    encoder->WriteData(wav.data(), (int) wav.count());
-    encoder->Finish();
+    try {
+        encoder->WriteData(wav.data(), (int) wav.count());
+        encoder->Finish();
+    } catch (const LameEncodeError &e) {
+        fprintf(stderr, "error: %s (error %d)\n", LameEncodeErrorText(e.code), e.code);
+        return false;
+    }
     return true;
 }
 
@@ -771,9 +1016,10 @@ static int ProbeLameOutRate(EncoderConfig &cfg, int inRate) {
 }
 
 /* --------------------------------- main -------------------------------- */
-#define SUPERLAME_VERSION   "1.1.2"
-#define SUPERLAME_LAME_VER  "3.101 beta 3 (SVN r6531)"
-#define SUPERLAME_MPG123    "1.33.6"
+#define SUPERLAME_VERSION   "1.2.0"
+#define SUPERLAME_LAME_VER  "4.1"
+/* Asked of the linked libmpg123, so it always names the decoder that is built in. */
+#define SUPERLAME_MPG123    mpg123_distversion(nullptr, nullptr, nullptr)
 
 /* One-line banner printed at the top of every run. Shows SuperLAME's own
  * version prominently, with the underlying LAME lineage in parentheses. (LAME's
@@ -794,7 +1040,7 @@ static void usage(const char *prog, FILE *f = stdout) {
     fprintf(f, "\n");
     fprintf(f, "usage: %s [options] <infile> [outfile.mp3]\n", prog);
     fprintf(f, "\n");
-    fprintf(f, "    <infile> is WAV (PCM 8/16/24/32-bit or 32/64-bit float), AIFF\n");
+    fprintf(f, "    <infile> is WAV/RF64/BW64/Wave64 (PCM 8/16/24/32-bit or 32/64-bit float), AIFF\n");
     fprintf(f, "    (16/24-bit) or FLAC (any bit depth, multithreaded decode), mono or\n");
     fprintf(f, "    stereo, any sample rate. Use \"-\" for stdin/stdout.\n");
     fprintf(f, "\n");
@@ -808,7 +1054,8 @@ static void usage(const char *prog, FILE *f = stdout) {
     fprintf(f, "    --preset p      medium / standard / extreme / insane, or 8..320 (ABR)\n");
     fprintf(f, "    --resample f    output sample rate in kHz or Hz (default: automatic)\n");
     fprintf(f, "    -q n            encoder quality 0..9 (slow..fast)\n");
-    fprintf(f, "                    NOTE: clamped to >=4 for CBR/ABR (bug #516 q4 fix)\n");
+    fprintf(f, "    --no-cbr-keep-bit-budget\n");
+    fprintf(f, "                    CBR: pad frames as stock LAME 4.1 does\n");
     fprintf(f, "    -m mode         stereo mode: a=auto  s=stereo  m=mono  j=joint\n");
     fprintf(f, "    -t n            worker threads (0 or omitted = all CPU threads)\n");
     fprintf(f, "    -v, --verbose   print encoding configuration and a timing summary\n");
@@ -852,8 +1099,9 @@ static void longhelp(const char *prog) {
     printf("    Audio is split into overlapping chunks encoded by N parallel LAME\n");
     printf("    instances, then reassembled into one bit-reservoir-correct MP3.\n");
     printf("    -t0 uses every hardware thread. Single-thread (-t1) output is\n");
-    printf("    bit-identical to stock LAME; multi-thread differs only by inaudible\n");
-    printf("    (<-45 dB) reservoir reconciliation at chunk seams.\n");
+    printf("    bit-identical to stock LAME (CBR: with --no-cbr-keep-bit-budget);\n");
+    printf("    multi-thread differs only by inaudible (<-45 dB) reservoir\n");
+    printf("    reconciliation at chunk seams.\n");
     printf("    The repacker carries the full set of fre:ac/BoCA reservoir fixes.\n");
     printf("    As a final safety net the output frame chain is verified, and if it\n");
     printf("    were ever broken the file is transparently re-encoded single-threaded\n");
@@ -891,10 +1139,17 @@ static void longhelp(const char *prog) {
     printf("    -v show the detected CPU and the engine chosen for it.\n");
     printf("    Override for testing: set env  SUPERLAME_ENGINE=sse2|znver3|znver4|znver5\n");
     printf("\n");
-    printf("THE q4 QUALITY FIX (LAME bug #516):\n");
-    printf("    Under LAME's current psymodel, CBR/ABR at -q 0..3 degrades quality.\n");
-    printf("    This build clamps -q to >=4 for CBR/ABR (maikmerten's patch). VBR is\n");
-    printf("    unaffected. Run with -v to see a notice when the clamp engages.\n");
+    printf("CBR/ABR QUALITY (LAME bug #516):\n");
+    printf("    Amplified noise shaping made CBR/ABR at -q 0..3 sound worse than at\n");
+    printf("    -q 4. LAME 4.1 fixes it upstream (maikmerten's Variant A): CBR and ABR\n");
+    printf("    leave the amplification off at every -q. VBR is unaffected.\n");
+    printf("\n");
+    printf("CBR BIT BUDGET (--no-cbr-keep-bit-budget):\n");
+    printf("    LAME 4.1's CBR search can settle on fewer bits than each frame holds,\n");
+    printf("    and the rest goes out as padding. SuperLAME keeps the search limit\n");
+    printf("    LAME 3.100 used, so CBR spends the bits it is given.\n");
+    printf("    --no-cbr-keep-bit-budget turns this off, so CBR matches stock LAME\n");
+    printf("    4.1. VBR and ABR are unaffected.\n");
 }
 
 static void about() {
@@ -904,8 +1159,6 @@ static void about() {
     printf("\n");
     printf("  * LAME %s -- the encoder core, the de-facto best MP3 encoder.\n", SUPERLAME_LAME_VER);
     printf("  * libmpg123 %s -- built in as the MPEG decoder (the --decode path).\n", SUPERLAME_MPG123);
-    printf("  * maikmerten's \"q4\" patch -- fixes the CBR/ABR quality regression\n");
-    printf("    reported as LAME bug #516.\n");
     printf("  * SuperFast multithreading -- Robert Kausch's (fre:ac) technique of\n");
     printf("    running many encoder instances in parallel and repacking the MP3\n");
     printf("    bit reservoir, ported here as a standalone tool.\n");
@@ -931,10 +1184,10 @@ static void features() {
     printf("  [x] Multithreaded SuperFast encoding (near-linear speedup)\n");
     printf("  [x] Bit-reservoir-correct output (decodes cleanly everywhere)\n");
     printf("  [x] LAME/Xing info tag (frame count, TOC, length, CRC)\n");
-    printf("  [x] q4 quality fix for CBR/ABR (LAME bug #516)\n");
+    printf("  [x] LAME 4.1's CBR/ABR quality fix (bug #516, Variant A)\n");
     printf("  [x] Runtime CPU dispatch: znver5 / znver4 / znver3 / x86-64 (CPUID)\n");
     printf("  [x] MP3 -> WAV decoding (--decode, via libmpg123)\n");
-    printf("  [x] WAV + AIFF + FLAC input (FLAC = multithreaded decode)\n");
+    printf("  [x] WAV/RF64/BW64/Wave64 + AIFF + FLAC input (FLAC = multithreaded decode)\n");
     printf("  [x] WAV: PCM 8/16/24/32-bit + 32/64-bit float; any rate; stdin/stdout\n");
     printf("  [x] full-precision float pipeline for >16-bit sources (no early truncation)\n");
     printf("  [x] high-quality parallel resampling (r8brain); --resample + low-bitrate auto\n");
@@ -959,7 +1212,6 @@ static void license() {
     printf("    LAME      https://lame.sourceforge.io/\n");
     printf("    mpg123    https://www.mpg123.de/\n");
     printf("    SuperFast https://www.freac.org/  (github.com/enzo1982/BoCA)\n");
-    printf("    bug #516  https://sourceforge.net/p/lame/bugs/516/\n");
 }
 
 static void version() {
@@ -971,7 +1223,7 @@ static void version() {
     printf("                players and analysers see the true encoder lineage.)\n");
     printf("  decoder    : libmpg123 %s (built-in)\n", SUPERLAME_MPG123);
     printf("  resampler  : r8brain-free-src (linear-phase, parallelized)\n");
-    printf("  quality    : maikmerten q4 patch (LAME bug #516, CBR/ABR)\n");
+    printf("  quality    : LAME 4.1's CBR/ABR fix for bug #516 (Variant A)\n");
     printf("  parallel   : SuperFast chunk-split + bit-reservoir repack (R. Kausch)\n");
     printf("  engines    : znver5 / znver4 / znver3 / x86-64 (CPUID-selected)\n");
     printf("  cpu        : %s\n", CpuDescription());
@@ -1071,6 +1323,7 @@ int main(int argc, char **argv) {
         else if (a == "--decode")              { decode = true; }
         else if (a == "--quiet")               { quiet = true; }
         else if (a == "--bench")               { benchRuns = 1; }
+        else if (a == "--no-cbr-keep-bit-budget") { cfg.cbrKeepBitBudget = false; }
         else if (a.compare(0, 8, "--bench=") == 0) {
             if (!ParseNumber(a.c_str() + 8, 1, 1000, benchRuns)) {
                 fprintf(stderr, "--bench=N: N must be 1..1000\n"); return 1;
@@ -1454,18 +1707,16 @@ int main(int argc, char **argv) {
     cfg.channels = wav.channels;
     cfg.useFloat = wav.useFloat;
 
+    // Report the effective default after LAME caps it for MPEG-2 or 2.5.
+    const int displayCbr = std::min(cfg.bitrate, cfg.rate < 16000 ? 64 : cfg.rate < 32000 ? 160 : 320);
+    const char *channelMode = stereoName(cfg.channels == 1 ? MONO : cfg.stereoMode);
     const char *outDisp = outPath ? outPath : "(bench: no output)";
-
-    /* Effective -q after the q4 clamp, for display. */
-    int effQ = cfg.quality;
-    bool clamped = false;
-    if (cfg.vbrMode != vbr_mtrh && effQ >= 0 && effQ < 4) { effQ = 4; clamped = true; }
 
     if (verbose && !quiet) {
         const int spf = cfg.rate >= 32000 ? 1152 : 576;
         const char *mpeg = cfg.rate >= 32000 ? "MPEG-1" : cfg.rate >= 16000 ? "MPEG-2" : "MPEG-2.5";
         double ratio = (double) cfg.rate * cfg.channels * 16
-                     / ((cfg.vbrMode == vbr_off ? cfg.bitrate : cfg.abrBitrate) * 1000.0);
+                     / ((cfg.vbrMode == vbr_off ? displayCbr : cfg.abrBitrate) * 1000.0);
         fprintf(stderr, "\n");
         fprintf(stderr, "Encoding %s\n", inPath);
         fprintf(stderr, "      to %s\n", outDisp);
@@ -1473,13 +1724,13 @@ int main(int argc, char **argv) {
                 SelectLameEngine().name, CpuDescription(), numThreads);
         if (cfg.vbrMode == vbr_mtrh)
             fprintf(stderr, "Encoding as %.3g kHz %s %s Layer III  VBR -V%g\n",
-                    cfg.rate / 1000.0, stereoName(cfg.stereoMode), mpeg, requestedVbrQuality);
+                    cfg.rate / 1000.0, channelMode, mpeg, requestedVbrQuality);
         else
-            fprintf(stderr, "Encoding as %.3g kHz %s %s Layer III (%.1fx) %s %d kbps qval=%d\n",
-                    cfg.rate / 1000.0, stereoName(cfg.stereoMode), mpeg, ratio, modeName(cfg.vbrMode),
-                    cfg.vbrMode == vbr_off ? cfg.bitrate : cfg.abrBitrate, effQ < 0 ? 4 : effQ);
-        if (clamped)
-            fprintf(stderr, "CBR/ABR: -q %d clamped to 4 (bug #516 quality fix)\n", cfg.quality);
+            fprintf(stderr, "Encoding as %.3g kHz %s %s Layer III (%.1fx) %s %d kbps qval=%d%s\n",
+                    cfg.rate / 1000.0, channelMode, mpeg, ratio, modeName(cfg.vbrMode),
+                    cfg.vbrMode == vbr_off ? displayCbr : cfg.abrBitrate,
+                    cfg.quality < 0 ? 3 : cfg.quality,   /* LAME's default for CBR/ABR */
+                    cfg.vbrMode == vbr_off && cfg.cbrKeepBitBudget ? "  keep bit budget" : "");
         fprintf(stderr, "Frame size: %d samples   Input: %d samples (%.2f s)%s\n",
                 spf, (int) wav.count() / cfg.channels,
                 (double) (wav.count() / cfg.channels) / cfg.rate,
@@ -1489,9 +1740,10 @@ int main(int argc, char **argv) {
         char rate[32];
         if (cfg.vbrMode == vbr_mtrh)      snprintf(rate, sizeof rate, "VBR -V%g", requestedVbrQuality);
         else if (cfg.vbrMode == vbr_abr)  snprintf(rate, sizeof rate, "ABR %d kbps", cfg.abrBitrate);
-        else                              snprintf(rate, sizeof rate, "CBR %d kbps", cfg.bitrate);
+        else                              snprintf(rate, sizeof rate, "CBR %d kbps%s", displayCbr,
+                                                   cfg.cbrKeepBitBudget ? " (keep bit budget)" : "");
         fprintf(stderr, "Encoding %s -> %s : %.3g kHz %s, %s, %d thread(s), %s\n",
-                inPath, outDisp, cfg.rate / 1000.0, stereoName(cfg.stereoMode),
+                inPath, outDisp, cfg.rate / 1000.0, channelMode,
                 rate, numThreads, SelectLameEngine().name);
     }
 
@@ -1507,7 +1759,7 @@ int main(int argc, char **argv) {
     /* --bench=N repeats the encode on the already-in-RAM PCM: iterations are
      * pure encode+repack with zero I/O, so min-of-N isolates steady-state
      * speed. Without --bench this loop runs exactly once (unchanged behavior). */
-    struct BenchRun { double wall, cpu; bool stFallback; int threads; };
+    struct BenchRun { double wall, cpu; bool stFallback; int threads; SeamStats seams; };
     std::vector<BenchRun> benchRun;
     int totalRuns = benchRuns > 0 ? benchRuns : 1;
 
@@ -1523,6 +1775,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: out of memory during encoding (file too large for available RAM).\n");
             return 1;
         }
+        SeamStats seams = g_seamStats;   /* the MT encode's, not a fallback's */
 
         /* Self-heal: the parallel bit-reservoir repacker has a rare corner case on
          * pathological dynamics where one frame's chaining is left inconsistent. If
@@ -1544,7 +1797,7 @@ int main(int argc, char **argv) {
             }
         }
         benchRun.push_back({ std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                            ProcessCpuSeconds() - c0, stFallback, numThreads });
+                            ProcessCpuSeconds() - c0, stFallback, numThreads, seams });
         driver = std::move(d);
     }
 
@@ -1630,6 +1883,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "bench: frames=%lld kbps=%.0f threads=%d engine=%s\n",
                     frames, kbps, numThreads, engine);
         }
+        /* Seam repair of the reported run: re-encodes, and how long they held
+         * up the dispatching thread (while held, idle workers get no blocks). */
+        fprintf(stderr, "bench: seams re-encodes=%d seam-wait=%.2fs (%.1f%% of wall)\n",
+                best->seams.reencodes, best->seams.dispatchWait,
+                best->wall > 0 ? 100.0 * best->seams.dispatchWait / best->wall : 0.0);
     }
 
     if (outPath) {

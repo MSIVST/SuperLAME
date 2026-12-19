@@ -24,6 +24,7 @@ SuperWorker::SuperWorker(const EncoderConfig &config, bool parallel) : parallel(
     /* Bitrate / VBR (SuperFast "Preset 0" custom path). */
     if (config.vbrMode == vbr_off) {
         eng->set_brate(context, config.bitrate);
+        if (config.cbrKeepBitBudget) eng->set_cbr_keep_bit_budget(context, 1);
     }
 
     if (config.quality >= 0) eng->set_quality(context, config.quality);
@@ -114,6 +115,13 @@ void SuperWorker::Run() {
                 dataLength = eng->encode_flush(context, mp3out, maxPacketSize);
             }
 
+            if (dataLength < 0) {
+                /* LAME refused the call (4.1 keeps an internal error sticky).
+                 * Keep nothing of it; the encoder reports the error and stops. */
+                lameError = dataLength;
+                packetBuffer.resize(packetBuffer.size() - maxPacketSize);
+                break;
+            }
             packetBuffer.resize(packetBuffer.size() - maxPacketSize + dataLength);
 
             if (samplesLeft < 0 && dataLength == 0) break;
@@ -124,10 +132,11 @@ void SuperWorker::Run() {
         }
 
         /* Flush at the end of each block in parallel mode. */
-        if (parallel) {
+        if (parallel && lameError == 0) {
             packetBuffer.resize(packetBuffer.size() + maxPacketSize);
             int dataLength = eng->encode_flush_nogap(
                 context, packetBuffer.data() + packetBuffer.size() - maxPacketSize, maxPacketSize);
+            if (dataLength < 0) { lameError = dataLength; dataLength = 0; }
             packetBuffer.resize(packetBuffer.size() - maxPacketSize + dataLength);
             if (dataLength > 0) packetSizes.push_back(dataLength);
         }
@@ -156,7 +165,23 @@ void SuperWorker::Encode(const unsigned char *buffer, int offset, int size, bool
     signalCV.notify_all();
 }
 
-void SuperWorker::ReEncode(int skipFrames, int dummyFrames) {
+void SuperWorker::TakeResults(std::vector<unsigned char> &samples, std::vector<unsigned char> &packets,
+                              std::vector<int> &sizes) {
+    std::lock_guard<std::recursive_mutex> lock(workerMutex);
+    samplesBuffer.swap(samples);
+    packetBuffer.swap(packets);
+    packetSizes.swap(sizes);
+    packetBuffer.clear();
+    packetSizes.clear();
+}
+
+void SuperWorker::LoadBlock(const std::vector<unsigned char> &samples) {
+    std::lock_guard<std::recursive_mutex> lock(workerMutex);
+    samplesBuffer = samples;
+    leadBuffer.clear();
+}
+
+void SuperWorker::ReEncode(int skipFrames, int dummyFrames, int leadFrames) {
     int skipSamples  = skipFrames  * frameSize * channels;
     int dummySamples = dummyFrames * frameSize * channels;
 
@@ -164,10 +189,12 @@ void SuperWorker::ReEncode(int skipFrames, int dummyFrames) {
     size_t skipBytes   = (size_t) skipSamples * sampleBytes;
     std::vector<unsigned char> backupBuffer(samplesBuffer.size() - skipBytes);
     memcpy(backupBuffer.data(), samplesBuffer.data() + skipBytes, backupBuffer.size());
+    leadBuffer.insert(leadBuffer.end(), samplesBuffer.begin(), samplesBuffer.begin() + skipBytes);
+    size_t leadBytes = std::min(leadBuffer.size(), (size_t) leadFrames * frameSize * channels * sampleBytes);
 
     /* Build dummy data to pressure the reservoir (same pattern as the short
      * path; for float, scale the i*147 pattern into normalized range). */
-    std::vector<unsigned char> dummyBuffer((size_t) dummySamples * sampleBytes);
+    std::vector<unsigned char> dummyBuffer((size_t) dummySamples * sampleBytes + leadBytes);
     if (useFloat) {
         float *d = (float *) dummyBuffer.data();
         for (int i = 0; i < dummySamples; i++) d[i] = (float) (short) (i * 147) / 32768.0f;
@@ -176,15 +203,35 @@ void SuperWorker::ReEncode(int skipFrames, int dummyFrames) {
         for (int i = 0; i < dummySamples; i++) d[i] = (short) (i * 147);
     }
 
-    /* Encode dummy frames to pressure reservoir. */
-    Encode(dummyBuffer.data(), 0, dummySamples, flush);
+    /* Then the audio before the restart. The flush at the end of this encode
+     * empties the bit reservoir but keeps LAME's look-ahead samples and
+     * psychoacoustic state, so the block's first frames are encoded hearing
+     * what came before them in the music, not the end of the dummy signal. */
+    if (leadBytes > 0)
+        memcpy(dummyBuffer.data() + (size_t) dummySamples * sampleBytes,
+               leadBuffer.data() + leadBuffer.size() - leadBytes, leadBytes);
+
+    /* Encode the dummy frames and the lead-in. Never with the end-of-file flush,
+     * even for the last block: it leaves fewer samples in LAME's buffer, and
+     * whatever is encoded next comes out that much early. */
+    Encode(dummyBuffer.data(), 0, (int) (dummyBuffer.size() / sampleBytes), false);
 
     workerMutex.unlock();
     WaitUntilReady();
     workerMutex.lock();
 
     /* Re-encode previous samples. */
-    Encode(backupBuffer.data(), 0, (int) (backupBuffer.size() / sampleBytes), flush);
+    Encode(backupBuffer.data(), 0, (int) (backupBuffer.size() / sampleBytes), false);
+
+    workerMutex.unlock();
+    WaitUntilReady();
+    workerMutex.lock();
+}
+
+void SuperWorker::FinishBlock() {
+    size_t restBytes = samplesBuffer.size() % ((size_t) frameSize * channels * sampleBytes);
+    std::vector<unsigned char> rest(samplesBuffer.end() - restBytes, samplesBuffer.end());
+    Encode(rest.data(), 0, (int) (rest.size() / sampleBytes), true);
 
     workerMutex.unlock();
     WaitUntilReady();

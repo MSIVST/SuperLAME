@@ -1,23 +1,22 @@
 # SuperLAME
 
-SuperLAME encodes WAV, AIFF, and FLAC audio to MP3 on 64-bit Windows. It uses
-LAME 3.101 beta 3 (SVN r6531) and can encode one file with multiple CPU threads.
-It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.33.6.
+SuperLAME encodes WAV, RF64, BW64, Wave64, AIFF, and FLAC audio to MP3 on 64-bit Windows. It uses
+LAME 4.1 and can encode one file with multiple CPU threads.
+It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.34.1.
 
 ## Install and encode
 
-1. Download `SuperLAME-1.1.2-win64.zip` from the [1.1.2 release](https://github.com/MSIVST/SuperLAME/releases/tag/v1.1.2).
+1. Download `SuperLAME-1.2.0-win64.zip` from the [1.2.0 release](https://github.com/MSIVST/SuperLAME/releases/tag/v1.2.0).
 2. Extract the ZIP. Open a terminal in the directory containing the executable.
 3. Encode a file at VBR quality 3.3. Supply a different filename for the output.
 
 ```powershell
-.\SuperLAME-1.1.2.exe -V 3.3 -q 4 input.wav output.mp3
+.\SuperLAME-1.2.0.exe -V 3.3 -q 4 input.wav output.mp3
 ```
 
 ## What's in the box
 
-- **Encoder:** LAME 3.101 beta 3 (SVN r6531) with maikmerten's "q4" quality fix
-  (LAME bug #516).
+- **Encoder:** LAME 4.1 with the upstream fix for bug #516 and CBR bit-budget preservation.
 - **SuperFast MT:** parallel-instance encoding + bit-reservoir repacker
   (ported from fre:ac/BoCA, GPL), with a self-healing fallback that guarantees
   valid output.
@@ -33,7 +32,7 @@ It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.33.6.
   below Intel-specific tuning. (Reasoned from the ISA + dispatch logic; not yet
   benchmarked on a physical Intel box — Intel reports welcome.)
 - **Decoder:** MP3 → WAV via built-in libmpg123 (`--decode`).
-- **Input:** WAV (PCM 8/16/24/32-bit + 32/64-bit float), AIFF (16/24-bit), and
+- **Input:** WAV, RF64, BW64 and Sony Wave64 (.w64) (PCM 8/16/24/32-bit + 32/64-bit float), AIFF (16/24-bit), and
   FLAC (up to 24-bit, **multithreaded decode**), mono/stereo, any sample rate;
   `-` = stdin/stdout (all status output goes to stderr, so it never touches the
   piped stream). **Piping note:** legacy Windows PowerShell 5.x corrupts binary
@@ -49,7 +48,7 @@ It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.33.6.
   comments and embedded cover art through automatically (CLI flags win).
 - **Robustness:** graceful out-of-memory refusal, hardened WAV/AIFF/MP3/FLAC
   parsers (input-fuzzed + tested against the IETF FLAC conformance corpus;
-  lying FLAC headers can't trigger runaway allocations), files up to ~4 GB.
+  lying FLAC headers can't trigger runaway allocations).
 - **Benchmarking:** `--bench[=N]` encodes fully in RAM and writes nothing,
   reporting a read/resample/encode stage split and both clocks, labeled:
   `play/wall` (honest multithreaded throughput), `play/cpu` (per-core figure
@@ -59,14 +58,15 @@ It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.33.6.
 ## Usage
 
 ```
-SuperLAME-1.1.2 [options] <infile> [outfile.mp3]
+SuperLAME-1.2.0 [options] <infile> [outfile.mp3]
 
   -b n            standard MP3 CBR bitrate (kbps)
   --abr n         ABR bitrate, 8..320 kbps
   -V n            VBR quality 0..9.999 (0=best, e.g. -V3.3)
   --preset p      medium / standard / extreme / insane, or 8..320 (ABR)
   --resample f    8, 11.025, 12, 16, 22.05, 24, 32, 44.1 or 48 kHz, or equivalent Hz
-  -q n            encoder quality (clamped to >=4 for CBR/ABR: bug #516)
+  -q n            encoder quality (0 through 9, default 3 for CBR/ABR)
+  --no-cbr-keep-bit-budget  use stock LAME 4.1 CBR bit allocation
   -m mode         a=auto s=stereo m=mono j=joint
   -t n            worker threads (0 = all cores)
   --decode        decode to WAV using the first MP3 segment's rate and channel count
@@ -76,12 +76,12 @@ SuperLAME-1.1.2 [options] <infile> [outfile.mp3]
   --version --about --features --longhelp --license
 ```
 
-Run `SuperLAME-1.1.2 --longhelp` for the full listing.
+Run `SuperLAME-1.2.0 --longhelp` for the full listing.
 
 ### foobar2000 custom encoder
 
 1. In Converter Setup, open **Output format** and add a **Custom** encoder.
-2. Set **Encoder** to `SuperLAME-1.1.2.exe` and **Extension** to `mp3`.
+2. Set **Encoder** to `SuperLAME-1.2.0.exe` and **Extension** to `mp3`.
 3. Set **Parameters** to `-V 3.3 -q 4 - %d`. The dash reads WAV from standard
    input. foobar2000 replaces `%d` with the output filename.
 4. To pass a temporary WAV by filename, use `-V 3.3 -q 4 %s %d`.
@@ -106,9 +106,15 @@ whole WAV. If a later segment changes format, the decoder converts it to that
 format. `--id3v1-only` writes supported text fields and omits cover art.
 Use `--id3v2-only` to write an ID3v2.4 tag with a JPEG or PNG cover.
 
+SuperLAME checks declared WAV sizes and rejects incomplete sample frames.
+For piped RIFF with unknown sizes, it reads to EOF. The decoder rejects an
+MP3 that ends before its declared frame count. Without a reliable count,
+a missing tail can be indistinguishable from a complete stream.
+Decoded output remains 16-bit RIFF WAV with a 32-bit size limit.
+
 ## Using with FFmpeg
 
-For WAV, AIFF and FLAC sources, skip FFmpeg — SuperLAME reads them natively
+For WAV, RF64, BW64, Wave64, AIFF and FLAC sources, skip FFmpeg — SuperLAME reads them natively
 (file or stdin). Use FFmpeg only for sources SuperLAME can't read (lossy
 inputs, video soundtracks):
 
@@ -128,8 +134,8 @@ Xing/Info tag even on the pipe. Full verified list and command patterns:
 
 ## Building
 
-Extract the source release. It includes the frontend, patched LAME r6531,
-libmpg123 1.33.6, the r8brain headers, and dr_flac. Build the decoder first,
+Extract the source release. It includes the frontend, LAME 4.1 and the CBR patch,
+libmpg123 1.34.1, the r8brain headers, and dr_flac. Build the decoder first,
 then the four encoder libraries, then the Windows executable. Follow the
 [Windows build and test instructions](docs/BUILDING.md).
 
@@ -142,9 +148,9 @@ then the four encoder libraries, then the Windows executable. Follow the
   serial bit-reservoir repacker and the chunk-overlap tax are the remaining
   ceiling. `--bench` reports these numbers for your own machine; note that
   files under ~300 MB go cache-resident and flatten wall timings.
-- **Memory:** the whole input, its float expansion, and the output MP3 are held
-  in RAM, so practical input is ~1–2 GB (up to ~4 GB for plain 16-bit). Larger
-  inputs are refused with a clear message rather than crashing.
+- **Memory:** RF64, BW64 and Wave64 support input larger than 4 GiB.
+  SuperLAME buffers the whole file. Up to 2,147,483,647 interleaved samples
+  are supported, subject to available RAM and resampling. Split larger inputs.
 - In the 1.1.2 VBR comparison, 77 single-thread encodes matched the LAME
   reference byte for byte when LAME kept the input sample rate. Multithreaded
   encoding can produce different frame data at chunk boundaries.
@@ -152,11 +158,10 @@ then the four encoder libraries, then the Windows executable. Follow the
   `--resample`) is resampled up-front with r8brain — LAME's own per-frame
   resampler never runs inside a worker, which keeps MT length exactly equal to
   single-thread.
-- **FLAC limits:** the bundled dr_flac decoder handles up to 24-bit; 32-bit-per-
-  sample FLAC and a few unusual streams (mid-stream sample-rate/channel changes,
-  extreme Rice partition orders) are refused or partially decoded with a clear
-  message rather than producing garbage. Standard FLAC (any blocksize, predictor
-  order, hi-res up to 384 kHz, mono/stereo) is fully supported.
+- **FLAC limits:** use a constant sample rate and one or two channels at up
+  to 24 bits per sample. A mid-stream rate change can produce incorrect audio.
+  The decoder may accept an incorrect maximum frame size in the file header.
+  Use a dedicated FLAC validator to check source integrity.
 
 ## Testing
 
@@ -164,10 +169,13 @@ then the four encoder libraries, then the Windows executable. Follow the
 - `regression.ps1` — encoding validity, thread and engine parity, frame counts,
   benchmarking, CLI validation, output protection, VBR mapping, cover tags,
   and joined MP3 decoding.
-- `fuzz_input.ps1` — malformed WAV/AIFF/MP3/FLAC input fuzzing.
+- `fuzz_input.ps1` — malformed WAV/RF64/BW64/Wave64/AIFF/MP3/FLAC input fuzzing.
 - `flac_conformance.ps1` — the IETF CELLAR flac-test-files corpus.
 - `odaq.ps1` — objective ST-vs-MT parity over the ODAQ reference corpus.
 - `sqam.ps1` / `scaling.ps1` — EBU SQAM quality + core-scaling benchmarks.
+- `lame41_parity.ps1` compares single-thread MP3 audio frames with stock LAME 4.1.
+- `seam_stall.ps1` checks dispatch delays, block switching, sample counts,
+  repeatability and errors against the source across the album and in short windows.
 
 See `docs/` for measured results.
 

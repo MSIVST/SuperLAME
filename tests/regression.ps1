@@ -309,14 +309,14 @@ if ($LASTEXITCODE) { throw "Could not generate VBR input" }
 $auto = "$work\mapped.mp3"; $forced = "$work\explicit.mp3"
 & $exe --quiet -t1 '-V3.3' $low $auto
 $ok = $LASTEXITCODE -eq 0
-# r6531 maps 3.3 to 2.01882339 on 22.05 kHz input. With this source the
+# LAME 4.1 maps 3.3 to 2.01882339 on 22.05 kHz input (as r6531 did). With this source the
 # automatic filter is at Nyquist in both configurations.
 & $exe --quiet -t1 '-V2.01882339' --resample 22.05 $low $forced
 Check "22.05 kHz automatic V3.3 uses LAME's mapped quality" ($ok -and $LASTEXITCODE -eq 0 -and (Get-FileHash $auto).Hash -eq (Get-FileHash $forced).Hash)
 & $exe --quiet -t1 '-V8.75' $low $auto
 $ok = $LASTEXITCODE -eq 0
 $bytes = [IO.File]::ReadAllBytes($auto)
-$lame = [Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(512,$bytes.Length)).IndexOf('LAME3.')
+$lame = [Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(512,$bytes.Length)).IndexOf('LAME4.')
 Check "22.05 kHz automatic V8.75 keeps LAME's disabled low-pass" ($ok -and $lame -ge 0 -and $bytes[$lame + 10] -eq 0)
 
 $cover = "$work\large-cover.png"
@@ -352,6 +352,179 @@ foreach ($i in 0,1) {
     $expected = $first.frames + $second.frames * $first.rate / $second.rate
     $actual = ($bytes.Length - 44) / (2 * $first.channels)
     Check "joined MP3 keeps $($first.rate) Hz/$($first.channels) ch and both durations" ($ok -and [BitConverter]::ToInt32($bytes,24) -eq $first.rate -and [BitConverter]::ToInt16($bytes,22) -eq $first.channels -and [Math]::Abs($actual-$expected) -le 1)
+}
+
+Write-Host "=== M) Non-finite and out-of-range float input ===" -ForegroundColor Cyan
+# LAME 4.1 refuses a float sample that is NaN, infinite, or louder than 4096
+# times full scale, but only once encoding reaches it. The reader refuses such
+# a file before encoding, so the destination is never touched. (r6531, the
+# earlier engine, aborted in psymodel.c on NaN/Inf instead: 0xC0000409.)
+function New-FloatWav($path, $bits, $value) {
+    $frames = 44100; $bps = $bits / 8
+    $ms = New-Object IO.MemoryStream; $bw = New-Object IO.BinaryWriter($ms)
+    $bw.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $bw.Write([int](36 + $frames * 2 * $bps))
+    $bw.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); $bw.Write([int]16)
+    $bw.Write([int16]3); $bw.Write([int16]2); $bw.Write([int]44100); $bw.Write([int](44100 * 2 * $bps))
+    $bw.Write([int16](2 * $bps)); $bw.Write([int16]$bits)
+    $bw.Write([Text.Encoding]::ASCII.GetBytes('data')); $bw.Write([int]($frames * 2 * $bps))
+    for ($i = 0; $i -lt $frames; $i++) {
+        $s = 0.5 * [Math]::Sin(2 * [Math]::PI * 440 * $i / 44100)
+        if ($i -eq 20000) { $s = $value }
+        if ($bits -eq 32) { $bw.Write([float]$s); $bw.Write([float]$s) } else { $bw.Write([double]$s); $bw.Write([double]$s) }
+    }
+    $bw.Flush(); [IO.File]::WriteAllBytes($path, $ms.ToArray()); $bw.Dispose()
+}
+$dest = "$work\nonfinite-dest.mp3"
+foreach ($case in @(@('f32 NaN',32,[double]::NaN), @('f32 +Inf',32,[double]::PositiveInfinity),
+                    @('f32 -Inf',32,[double]::NegativeInfinity), @('f32 4097x',32,4097.0),
+                    @('f64 NaN',64,[double]::NaN), @('f64 1e300 (overflows float)',64,1e300),
+                    @('f64 -5000x',64,-5000.0))) {
+    $in = "$work\nonfinite.wav"
+    New-FloatWav $in $case[1] $case[2]
+    [IO.File]::WriteAllText($dest, 'existing destination')
+    $keep = (Get-FileHash $dest).Hash
+    $log = & $exe --quiet $in $dest 2>&1
+    Check "$($case[0]) is refused with LAME 4.1's message, destination kept" ($LASTEXITCODE -eq 1 -and "$log" -match 'not a number, is infinite, or is more than 4096 times full scale' -and (Get-FileHash $dest).Hash -eq $keep)
+}
+foreach ($case in @(@('f32 2x full scale',32,2.0), @('f32 exactly 4096x',32,4096.0), @('f64 -4096x',64,-4096.0))) {
+    $in = "$work\loud-float.wav"; $out = "$work\loud-float.mp3"
+    New-FloatWav $in $case[1] $case[2]
+    & $exe --quiet $in $out 2>$null
+    Check "$($case[0]) still encodes and decodes clean" ($LASTEXITCODE -eq 0 -and (DecodeErrors $out) -eq 0)
+}
+
+Write-Host "=== N) LAME 4.1 encoder ===" -ForegroundColor Cyan
+# The encoder is stock LAME 4.1; tests/lame41_parity.ps1 compares its audio
+# frames with 4.1's own lame.exe. Every file names the encoder in its LAME tag.
+$out = "$work\lame41-tag.mp3"
+& $exe --quiet -t1 -b 128 $wavs["tone"] $out
+$ok = $LASTEXITCODE -eq 0
+$head = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($out), 0, 1024)
+Check "LAME tag names the LAME 4.1 encoder" ($ok -and $head.Contains('LAME4.1 '))
+# Bug #516 Variant A (upstream's fix) keeps -q 0..3 distinct for CBR/ABR. The
+# earlier Variant B patch clamped them to -q 4, which made these two identical.
+$q0 = "$work\cbr-q0.mp3"; $q4 = "$work\cbr-q4.mp3"
+& $exe --quiet -t1 -b 128 -q 0 $wavs["complex"] $q0; $ok = $LASTEXITCODE -eq 0
+& $exe --quiet -t1 -b 128 -q 4 $wavs["complex"] $q4; $ok = $ok -and $LASTEXITCODE -eq 0
+Check "CBR -q 0 is not clamped to -q 4" ($ok -and (Get-FileHash $q0).Hash -ne (Get-FileHash $q4).Hash)
+
+Write-Host "=== O) libmpg123 decoder ===" -ForegroundColor Cyan
+# MP3 input and --decode go through libmpg123. 1.33.7 stopped layer III
+# dequantization from using uninitialized values, and 1.33.8 stopped it reading
+# past its gainpow2 table (bug 396); a crafted MP3 reaches both. --version asks
+# the linked library for its version, so this checks what is built in.
+$verText = (& $exe --version) -join "`n"
+$mpgVer = if ($verText -match 'decoder\s+:\s+libmpg123 (\d+\.\d+\.\d+)') { [version]$Matches[1] } else { $null }
+Check "decoder is libmpg123 1.33.8 or newer (got $mpgVer)" ($mpgVer -and $mpgVer -ge [version]'1.33.8')
+
+Write-Host "=== P) CBR bit budget (--no-cbr-keep-bit-budget) ===" -ForegroundColor Cyan
+# In CBR, LAME 4.1 makes each later quantization candidate fit in the bits of the
+# latest accepted one, so the search drifts toward fewer bits and the frames it
+# pays for go out partly as padding. SuperLAME keeps the previous best's bit
+# count as the limit, as r6531 and LAME 3.100 did (FLAME's cbr_keep_bit_budget);
+# --no-cbr-keep-bit-budget gives stock LAME 4.1's CBR. On this pink noise at
+# 128 kbps, r6531 filled 98% of the frames and stock 4.1 fills 76%.
+#
+# AudioFill: the share of the bits available for audio that the frames spend on
+# it: the sum of part2_3_length over all granules, over the bits after each
+# frame's header, CRC and side information. MPEG-1 layer III; the first (Info)
+# frame is skipped.
+function AudioFill($mp3) {
+    $b = [IO.File]::ReadAllBytes($mp3)
+    $rates = 0,32,40,48,56,64,80,96,112,128,160,192,224,256,320
+    $srs = 44100,48000,32000
+    $pos = 0; $used = 0L; $avail = 0L; $first = $true
+    if ($b.Length -ge 10 -and $b[0] -eq 0x49 -and $b[1] -eq 0x44 -and $b[2] -eq 0x33) {
+        $pos = 10 + ([int]$b[6] -shl 21) + ([int]$b[7] -shl 14) + ([int]$b[8] -shl 7) + [int]$b[9]
+    }
+    while ($pos + 4 -le $b.Length -and $b[$pos] -eq 0xFF -and ($b[$pos+1] -band 0xFE) -eq 0xFA) {
+        $h2 = [int]$b[$pos+2]
+        $len = [int][math]::Floor(144000 * $rates[$h2 -shr 4] / $srs[($h2 -shr 2) -band 3]) + (($h2 -shr 1) -band 1)
+        $nch = if (([int]$b[$pos+3] -shr 6) -eq 3) { 1 } else { 2 }
+        $start = $pos + 4 + 2 * (1 - ([int]$b[$pos+1] -band 1))
+        if (-not $first) {
+            $bit = 9 + $(if ($nch -eq 1) { 5 } else { 3 }) + 4 * $nch
+            for ($g = 0; $g -lt 2 * $nch; $g++) {
+                $i = $start + ($bit -shr 3)
+                $v = ([int]$b[$i] -shl 16) + ([int]$b[$i+1] -shl 8) + [int]$b[$i+2]
+                $used += ($v -shr (12 - ($bit -band 7))) -band 0xFFF
+                $bit += 59
+            }
+            $avail += 8L * ($pos + $len - $start - (17 + 15 * ($nch - 1)))
+        }
+        $first = $false
+        $pos += $len
+    }
+    return $used / $avail
+}
+$cbrKeep = "$work\cbr-keep.mp3"; $cbrStock = "$work\cbr-stock.mp3"; $cbrKeepMt = "$work\cbr-keep-mt.mp3"
+& $exe --quiet -t1 -b 128 $wavs["noise"] $cbrKeep; $ok = $LASTEXITCODE -eq 0
+& $exe --quiet -t1 -b 128 --no-cbr-keep-bit-budget $wavs["noise"] $cbrStock; $ok = $ok -and $LASTEXITCODE -eq 0
+& $exe --quiet -t4 -b 128 $wavs["noise"] $cbrKeepMt; $ok = $ok -and $LASTEXITCODE -eq 0
+$fillKeep = if ($ok) { AudioFill $cbrKeep } else { 0 }
+$fillStock = if ($ok) { AudioFill $cbrStock } else { 0 }
+$fillKeepMt = if ($ok) { AudioFill $cbrKeepMt } else { 0 }
+Check ("CBR spends its bits by default (fill {0:P1}, stock 4.1 {1:P1})" -f $fillKeep, $fillStock) ($ok -and $fillKeep -ge 0.95)
+Check "--no-cbr-keep-bit-budget gives stock 4.1's padded CBR" ($ok -and $fillStock -le $fillKeep - 0.10)
+# Every worker, and the encoder that repairs seams, must get the setting.
+Check ("multithreaded encodes apply it too (fill {0:P1})" -f $fillKeepMt) ($ok -and $fillKeepMt -ge 0.95)
+# The limit only exists in the CBR loop: VBR and ABR encodes do not change.
+$same = $true
+foreach ($m in @(@("-V", "2"), @("--abr", "160"))) {
+    $x = "$work\keep-on.mp3"; $y = "$work\keep-off.mp3"
+    & $exe --quiet -t1 @m $wavs["noise"] $x; $same = $same -and $LASTEXITCODE -eq 0
+    & $exe --quiet -t1 @m --no-cbr-keep-bit-budget $wavs["noise"] $y; $same = $same -and $LASTEXITCODE -eq 0
+    $same = $same -and (Get-FileHash $x).Hash -eq (Get-FileHash $y).Hash
+}
+Check "VBR and ABR are unchanged by the switch" $same
+
+# Large-file containers must deliver exactly the same samples as RIFF.
+foreach ($codec in 'pcm_s16le','pcm_s24le','pcm_f32le') {
+    $plain = "$work\base-$codec.wav"
+    & $ff -v error -y -f lavfi -i 'sine=frequency=997:duration=1:sample_rate=44100' -ac 2 -c:a $codec $plain
+    & $exe --quiet -t 1 $plain "$work\base.mp3"
+    $baseOK = $LASTEXITCODE -eq 0
+    foreach ($kind in 'w64','rf64','bw64') {
+        $file = "$work\input.$kind"
+        if ($kind -eq 'w64') { & $ff -v error -y -i $plain -c:a copy -f w64 $file }
+        else { & $ff -v error -y -i $plain -c:a copy -rf64 always -f wav $file }
+        $made = $LASTEXITCODE -eq 0
+        $bytes = [IO.File]::ReadAllBytes($file)
+        if ($kind -eq 'bw64') {
+            [Text.Encoding]::ASCII.GetBytes('BW64').CopyTo($bytes,0)
+            [IO.File]::WriteAllBytes($file,$bytes)
+        }
+        & $exe --quiet -t 1 $file "$work\large.mp3" 2>$null
+        Check "$kind $codec matches RIFF" ($made -and $baseOK -and $LASTEXITCODE -eq 0 -and (Get-FileHash "$work\large.mp3").Hash -eq (Get-FileHash "$work\base.mp3").Hash)
+    }
+}
+# Reject a forged Wave64 GUID, a chunk shorter than its own header, and
+# missing or inconsistent ds64 lengths even if the audio itself is intact.
+foreach ($case in @(@('w64',28,0),@('w64',56,23),@('rf64',12,0),@('rf64',44,1),@('rf64',35,255))) {
+    $bytes = [IO.File]::ReadAllBytes("$work\input.$($case[0])")
+    $bytes[$case[1]] = $case[2]
+    [IO.File]::WriteAllBytes("$work\bad-size.bin",$bytes)
+    & $exe --quiet "$work\bad-size.bin" "$work\bad-size.mp3" 2>$null
+    Check "reject invalid $($case[0]) field at offset $($case[1])" ($LASTEXITCODE -eq 1)
+}
+foreach ($file in $plain,"$work\input.w64","$work\input.rf64","$work\input.bw64","$work\base.mp3") {
+    $bytes = [IO.File]::ReadAllBytes($file)
+    [IO.File]::WriteAllBytes("$work\short.bin",$bytes[0..([int]($bytes.Length/2)-1)])
+    $opts = @(if ($file.EndsWith('.mp3')) { '--decode' })
+    $dest = "$work\preserve.bin"
+    [IO.File]::WriteAllText($dest,'keep')
+    & $exe --quiet @opts "$work\short.bin" $dest 2>$null
+    Check "truncated $(Split-Path $file -Leaf) preserves destination" ($LASTEXITCODE -eq 1 -and [IO.File]::ReadAllText($dest) -eq 'keep')
+}
+foreach ($hz in 8000,22050,44100) {
+    $kb = if ($hz -eq 8000) { 64 } elseif ($hz -eq 22050) { 160 } else { 192 }
+    & $ff -v error -y -f lavfi -i "sine=duration=1:sample_rate=$hz" "$work\mono-rate.wav"
+    foreach ($option in @('', '-v')) {
+        $flags = @(if ($option) { $option })
+        $log = (& $exe @flags "$work\mono-rate.wav" "$work\mono-rate.mp3" 2>&1 | Out-String)
+        $actual = & $fp -v error -show_entries stream=channels,bit_rate -of csv=p=0 "$work\mono-rate.mp3"
+        Check "$hz Hz $option reports encoded mono and CBR rate" ($log -match "kHz mono.*CBR $kb kbps" -and $actual -eq "1,$($kb*1000)")
+    }
 }
 
 Write-Host "`n========================================" -ForegroundColor Cyan

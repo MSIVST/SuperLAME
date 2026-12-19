@@ -6,7 +6,7 @@ keep entries here short and user-facing.
 
 ## When you don't need FFmpeg
 
-SuperLAME reads WAV (PCM 8/16/24/32-bit, 32/64-bit float, EXTENSIBLE), AIFF and FLAC
+Since 1.2.0, SuperLAME reads RF64, BW64 and Sony Wave64 alongside WAV (PCM 8/16/24/32-bit, 32/64-bit float, EXTENSIBLE), AIFF and FLAC
 natively, at any sample rate, from a file or stdin. For those sources, skip FFmpeg
 entirely — it's simpler and avoids every quirk below:
 

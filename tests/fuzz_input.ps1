@@ -24,6 +24,14 @@ $seedWav  = [System.IO.File]::ReadAllBytes("$d\seed.wav")
 $seedAif  = [System.IO.File]::ReadAllBytes("$d\seed.aiff")
 $seedMp3  = [System.IO.File]::ReadAllBytes("$d\seed.mp3")
 $seedFlac = [System.IO.File]::ReadAllBytes("$d\seed.flac")
+& $ff -v error -y -i "$d\seed.wav" -c:a copy -f w64 "$d\seed.w64"
+& $ff -v error -y -i "$d\seed.wav" -c:a copy -rf64 always -f wav "$d\seed.rf64"
+$w64 = [IO.File]::ReadAllBytes("$d\seed.w64")
+$rf64 = [IO.File]::ReadAllBytes("$d\seed.rf64")
+$bw64 = $rf64.Clone()
+[Text.Encoding]::ASCII.GetBytes('BW64').CopyTo($bw64,0)
+$seeds = @(@($seedWav,"wav",$false), @($seedAif,"aiff",$false), @($seedMp3,"mp3",$true),
+           @($seedFlac,"flac",$false), @($w64,"w64",$false), @($rf64,"rf64",$false), @($bw64,"bw64",$false))
 $rng = New-Object System.Random 12345
 
 $total=0; $crashes=0; $crashFiles=@()
@@ -50,7 +58,7 @@ function RunCase($bytes, $ext, $decode, $label) {
 }
 
 Write-Host "=== Truncation fuzzing (cut files at many lengths) ==="
-foreach ($seed in @(@($seedWav,"wav",$false),@($seedAif,"aiff",$false),@($seedMp3,"mp3",$true),@($seedFlac,"flac",$false))) {
+foreach ($seed in $seeds) {
     $b=$seed[0]; $ext=$seed[1]; $dec=$seed[2]
     for ($len=0; $len -le [Math]::Min(200,$b.Length); $len+=4) {
         RunCase ($b[0..([Math]::Max(0,$len-1))]) $ext $dec "trunc-$ext-$len"
@@ -62,7 +70,7 @@ foreach ($seed in @(@($seedWav,"wav",$false),@($seedAif,"aiff",$false),@($seedMp
 }
 
 Write-Host "=== Bit-flip / byte-corruption fuzzing (mutate headers) ==="
-foreach ($seed in @(@($seedWav,"wav",$false),@($seedAif,"aiff",$false),@($seedMp3,"mp3",$true),@($seedFlac,"flac",$false))) {
+foreach ($seed in $seeds) {
     $b=$seed[0]; $ext=$seed[1]; $dec=$seed[2]
     for ($iter=0; $iter -lt 150; $iter++) {
         $m = $b.Clone()

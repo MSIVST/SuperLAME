@@ -1,0 +1,121 @@
+SuperLAME's one change to LAME 4.1: an option, off by default, that lets CBR
+keep LAME 3.100's (and r6531's) quantization search limit.
+
+Once the search finds a quantization with no audible distortion, LAME 4.1
+makes each later candidate fit in the bits of the latest accepted one, so it
+drifts toward fewer bits and the frame's unused bits go out as padding.
+lame_set_cbr_keep_bit_budget(gfp, 1) keeps the previous best's bit count as
+the limit instead. VBR and ABR are unaffected; with the option off the output
+is stock LAME 4.1's. The option and its name follow FLAME
+(https://github.com/marcoarment/flame), which found the same behaviour.
+
+Apply with patch -p1 in the lame-4.1 directory; build/build_dispatch.sh does.
+
+diff -ruN a/include/lame.h b/include/lame.h
+--- a/include/lame.h
++++ b/include/lame.h
+@@ -498,6 +498,12 @@
+ int CDECL lame_set_quant_comp_short(lame_global_flags *, int);
+ int CDECL lame_get_quant_comp_short(const lame_global_flags *);
+ 
++/* CBR only: 1 keeps later quantization candidates within the previous best's
++   bit count, as LAME 3.100 did, instead of the latest accepted one's, so CBR
++   spends the bits it is given. default=0 (FLAME's cbr_keep_bit_budget) */
++int CDECL lame_set_cbr_keep_bit_budget(lame_global_flags *, int);
++int CDECL lame_get_cbr_keep_bit_budget(const lame_global_flags *);
++
+ int CDECL lame_set_experimentalX(lame_global_flags *, int); /* compatibility*/
+ int CDECL lame_get_experimentalX(const lame_global_flags *);
+ 
+diff -ruN a/libmp3lame/lame.c b/libmp3lame/lame.c
+--- a/libmp3lame/lame.c
++++ b/libmp3lame/lame.c
+@@ -1294,6 +1294,7 @@
+ 
+     cfg->quant_comp = gfp->quant_comp;
+     cfg->quant_comp_short = gfp->quant_comp_short;
++    cfg->cbr_keep_bit_budget = gfp->cbr_keep_bit_budget;
+ 
+     cfg->use_temporal_masking_effect = gfp->useTemporal;
+     if (cfg->mode == JOINT_STEREO) {
+diff -ruN a/libmp3lame/lame_global_flags.h b/libmp3lame/lame_global_flags.h
+--- a/libmp3lame/lame_global_flags.h
++++ b/libmp3lame/lame_global_flags.h
+@@ -98,6 +98,7 @@
+     /* quantization/noise shaping */
+     int     quant_comp;
+     int     quant_comp_short;
++    int     cbr_keep_bit_budget;
+     int     experimentalY;
+     int     experimentalZ;
+     int     exp_nspsytune;
+diff -ruN a/libmp3lame/quantize.c b/libmp3lame/quantize.c
+--- a/libmp3lame/quantize.c
++++ b/libmp3lame/quantize.c
+@@ -1160,7 +1160,12 @@
+ 
+         /* save data so we can restore this quantization later */
+         if (better) {
+-            best_part2_3_length = cod_info->huffman.part2_3_length;
++            /* cbr_keep_bit_budget: later CBR candidates keep the previous
++               best's bit count as their limit, as LAME 3.100 did, rather
++               than this one's, so the search does not drift toward fewer
++               bits and CBR spends the bits it is given. */
++            best_part2_3_length = (cfg->cbr_keep_bit_budget && cfg->vbr == vbr_off)
++                ? best_noise_info.bits : cod_info->huffman.part2_3_length;
+             best_noise_info = noise_info;
+             best_huffman = cod_info->huffman;
+             best_quant = cod_info->quant;
+diff -ruN a/libmp3lame/set_get.c b/libmp3lame/set_get.c
+--- a/libmp3lame/set_get.c
++++ b/libmp3lame/set_get.c
+@@ -1705,6 +1705,38 @@
+     return 0;
+ }
+ 
++/*! Set whether CBR keeps the previous best's bit count as the search limit. */
++/*!
++  \param gfp the encoder instance.
++  \param keep 1 to keep it, as LAME 3.100 did; 0 (the default) to use the
++              latest accepted candidate's.
++  \return 0 on success, or -1 if the value is not 0 or 1 or the instance is
++          not usable.
++*/
++int
++lame_set_cbr_keep_bit_budget(lame_global_flags * gfp, int keep)
++{
++    if (is_lame_global_flags_valid(gfp) && (keep == 0 || keep == 1)) {
++        gfp->cbr_keep_bit_budget = keep;
++        return 0;
++    }
++    return -1;
++}
++
++/*! Get whether CBR keeps the previous best's bit count as the search limit. */
++/*!
++  \param gfp the encoder instance.
++  \return 1 if it does, 0 if not or if the instance is not usable.
++*/
++int
++lame_get_cbr_keep_bit_budget(const lame_global_flags * gfp)
++{
++    if (is_lame_global_flags_valid(gfp)) {
++        return gfp->cbr_keep_bit_budget;
++    }
++    return 0;
++}
++
+ 
+ /*! Suppress the extra bits normally spent above 16 kHz. */
+ /*!
+diff -ruN a/libmp3lame/util.h b/libmp3lame/util.h
+--- a/libmp3lame/util.h
++++ b/libmp3lame/util.h
+@@ -431,6 +431,7 @@
+ 
+         int     quant_comp;
+         int     quant_comp_short;
++        int     cbr_keep_bit_budget;
+ 
+         int     use_temporal_masking_effect;
+         int     use_safe_joint_stereo;

@@ -1,6 +1,7 @@
 # Build Plan: SuperFast-style, quality-patched, libmpg123-backed LAME for znver3
 
-> **Status: FINALIZED** — all decisions locked. Ready to execute Phase 0.
+> Historical plan for r6531. For LAME 4.1, follow [BUILDING.md](BUILDING.md).
+> The old patch files are available in the v1.1.2 source archive.
 
 ## Goal
 

@@ -1,5 +1,95 @@
 # Changelog
 
+## v1.2.0
+
+- Read RF64, BW64 and Sony Wave64 with the same PCM and float conversion as
+  WAV. The input can exceed 4 GiB within RAM and sample-count limits.
+- Reject incomplete WAV chunks and MP3 streams shorter than their declared
+  frame count before opening the destination. Keep unknown-size RIFF pipes.
+- Report mono input as mono and show the effective default CBR bitrate at
+  low sample rates in normal and verbose output.
+
+- Encode with LAME 4.1 (was LAME 3.101 beta 3, SVN r6531). Without resampling,
+  single-threaded output has the same MP3 frames as LAME 4.1's own encoder
+  built from the same source; for CBR, with `--no-cbr-keep-bit-budget` (below).
+  The LAME tag reads `LAME4.1`. With it:
+  - CBR and ABR use LAME 4.1's fix for bug #516: noise-shaping amplification
+    is off at every `-q`. SuperLAME's earlier fix raised `-q 0` through `-q 3`
+    to `-q 4` for CBR/ABR; they are distinct again, and `-v` shows the `-q` in use
+    (3 unless set).
+  - VBR is 2-5% faster.
+  - Each engine picks SSE2, AVX2 or AVX-512 routines at run time.
+  - The engines are built with `-ffast-math`, as upstream's release builds are:
+    3-5% faster single-threaded, about 2% at 16 threads. The coding noise is
+    unchanged; the last bits of the output differ. Against 1.1.2, VBR is then
+    8-11% faster.
+- CBR keeps its bit budget, as r6531 and LAME 3.100 did: SuperLAME patches
+  LAME 4.1 with FLAME's `cbr_keep_bit_budget`. In CBR, once LAME 4.1's
+  quantization search finds a candidate with no audible distortion, every later
+  candidate must fit in that one's bits, so the search drifts toward fewer bits
+  and the unused part of each frame goes out as padding. The patch keeps the
+  previous best's bit count as the limit. On the test album, frames are
+  99.2-99.7% full instead of 88.3-97.9%, the error against the source is
+  r6531's (-30.3 dB instead of -26.8 dB at 320 kbps), and 16 threads take 26%
+  less time at `-b 320` and 14% less at `-b 128`. Single-threaded, CBR takes
+  20-33% less time than stock 4.1 and 6-11% less than r6531. libmpg123 and
+  FFmpeg decode the output to within 1 LSB of each other. VBR and ABR are
+  unaffected.
+- Add `--no-cbr-keep-bit-budget`, which gives stock LAME 4.1's CBR: 7-20% slower
+  than 1.1.2's single-threaded, and at 320 kbps loud material leaves about a
+  tenth of each frame as padding where r6531 filled it. Upstream considers the
+  difference inaudible.
+- Stop the encode with LAME's message, and write nothing, when LAME reports an
+  error. A negative result used to cut bytes off frames already encoded.
+- Refuse float input that holds a NaN, an infinity, or a sample more than 4096
+  times full scale, with LAME 4.1's message, before writing any output. Such a
+  sample used to abort the encoder in the psychoacoustic model.
+- Repair multithreaded seams without stopping the other workers. When a block
+  could not be spliced onto the stream, its re-encode ran on the dispatching
+  thread, and no worker got new work until it finished. Repacking now runs on
+  its own thread, and re-encodes run on a dedicated encoder while the workers
+  continue. LAME 4.1 needs fewer repairs than r6531 did; on the test album that
+  needs the most, 16 threads encode 7% faster at `-b 256` and 5% faster at
+  `-V 0`. Single-threaded encodes, and multithreaded encodes without a seam
+  repair, are byte-identical to before.
+- `--bench` reports seam re-encodes and how long they held up dispatch.
+- Keep repaired multithreaded seams to the MP3 block-switching rules. When a
+  block's first frame does not fit the stream's bit reservoir, it is re-encoded
+  with fewer frames of warm-up, and the encoder then also heard fewer frames
+  of the music before the splice. It could open short blocks straight after a
+  long one, which libmpg123 and FFmpeg decode differently (by up to 4110 LSB
+  in one granule of 1.1.2's 192 kbps test album), and with no warm-up left it
+  could splice in the end of its dummy signal. Re-encodes now hear the same
+  four frames before the splice at any warm-up. In 124 test encodes, the 6
+  seams that broke the rules are legal, and the error against the source
+  around them is that of an ordinary seam (they were up to 21 dB worse than
+  single-threaded in a 2304-sample window). Encodes whose seams all fit at
+  full warm-up, 100 of the 124, are byte-identical to before.
+- Keep the last block in time when its seam is repaired. The re-encode started
+  from LAME's end-of-file flush, which leaves fewer samples in the encoder's
+  buffer than the flush between blocks. The last block, up to 3.3 seconds at
+  44.1 kHz, then played 21 ms early, one frame was missing, and up to 93 ms were
+  cut from the end. 1.1.2 does this too: at 4 threads, in 10 of 900 excerpts
+  that stop in the middle of loud songs. All 900 now have the right length.
+- Give up on a seam's warm-up sooner: below full warm-up, each length is tried
+  once instead of with 0 to 3 dummy frames. A seam takes at most 8 re-encodes
+  instead of 17 (12 instead of 33 below 32 kHz).
+- Harden the code that reads input files. The frontend, dr_flac and libmpg123
+  are built with stack cookies (`/GS`) and Control Flow Guard, and the
+  executable is marked CFG-aware. Encoding speed is unchanged; MP3 decoding is
+  1.5% slower. The LAME engines, which only see PCM, are built as before.
+- Decode MP3 with libmpg123 1.34.1 (was 1.33.6). Upstream's 1.33.7 and 1.33.8
+  fix layer III decoding of crafted files: dequantization could use
+  uninitialized values, and could read past its gain table (bug 396). The MP3s
+  tested decode to the same samples as before; decoding is about 1% slower.
+  `--version` now reports the version of the libmpg123 that is built in.
+- Build: `build_dispatch.sh` compiles LAME 4.1, including its vector routines,
+  with one patch, `patches/lame41-cbr-keep-bit-budget.diff`, which adds the CBR
+  bit budget; the final link adds compiler-rt's `clang_rt.builtins`.
+  `build_lame_reference.sh` builds stock `lame.exe`, without the patch, for
+  `tests/lame41_parity.ps1`. libmpg123 1.34 needs CMake 3.27 or newer, and its
+  library is now `libmpg123.lib`.
+
 ## v1.1.2 — Encoder settings, output protection, and MP3 decoding
 
 - Accept fractional VBR qualities from 0 to 9.999 in both forms, such as

@@ -22,6 +22,7 @@ struct EncoderConfig {
     float vbrQuality = 4.0f;
     int  lowpass = 0;        // resolved auto-VBR filter (0 = LAME default)
     int  quality  = -1;      // -q; -1 = leave at preset default
+    bool cbrKeepBitBudget = true;  // off with --no-cbr-keep-bit-budget (CBR only)
     MPEG_mode stereoMode = NOT_SET;
     bool useFloat = false;   // true: samples are normalized +/-1.0 float (>16-bit sources)
 };
@@ -46,6 +47,9 @@ private:
     /* Interleaved samples as raw bytes (short or float per sampleBytes). Raw
      * storage keeps the chunking math identical for both element types. */
     std::vector<unsigned char> samplesBuffer;
+    /* The block's audio before samplesBuffer, dropped by earlier ReEncode()
+     * calls on this block: the lead-in for the next one. */
+    std::vector<unsigned char> leadBuffer;
     std::vector<unsigned char> packetBuffer;
     std::vector<int>        packetSizes;
 
@@ -64,6 +68,7 @@ private:
     std::atomic<bool>       process{false};
     std::atomic<bool>       flush{false};
     std::atomic<bool>       quit{false};
+    std::atomic<int>        lameError{0};   // first negative LAME result, 0 if none
 
     void Run();
 
@@ -76,7 +81,20 @@ public:
     /* offset/size are in SAMPLES (not bytes); buffer is raw interleaved samples
      * of the worker's element type (short or float). */
     void Encode(const unsigned char *buffer, int offset, int size, bool last);
-    void ReEncode(int skipFrames, int dummyFrames);
+    /* Re-encode the current block from frame skipFrames, after dummyFrames of
+     * a dummy signal and then leadFrames of the block's audio before that
+     * frame, both discarded. Encodes whole frames only: once the last block
+     * fits, FinishBlock() encodes its remaining samples and ends the stream. */
+    void ReEncode(int skipFrames, int dummyFrames, int leadFrames);
+    void FinishBlock();
+
+    /* Hand the finished block (its input samples and encoded packets) to the
+     * caller by swapping buffers, so this worker can take the next block while
+     * the result waits to be repacked. The caller's buffers are recycled. */
+    void TakeResults(std::vector<unsigned char> &samples, std::vector<unsigned char> &packets,
+                     std::vector<int> &sizes);
+    /* Make a block encoded elsewhere this worker's current block, for ReEncode(). */
+    void LoadBlock(const std::vector<unsigned char> &samples);
 
     void GetInfoTag(std::vector<unsigned char> &buffer) const;
 
@@ -87,8 +105,12 @@ public:
     bool Release() { workerMutex.unlock(); return true; }
 
     bool IsReady() const { return !process.load(); }
+    std::thread::native_handle_type NativeHandle() { return thread->native_handle(); }   // after Start()
     int GetFrameSize() const { return frameSize; }
     bool IsFinalResult() const { return flush.load(); }
+    /* The negative result of a LAME encode or flush call that stopped this
+     * worker, or 0. Check it once the worker is ready. */
+    int LameError() const { return lameError.load(); }
 
     /* Block (event wait, no polling) until this worker has finished its
      * current chunk and can accept the next one. */

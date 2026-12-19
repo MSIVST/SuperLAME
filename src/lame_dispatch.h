@@ -25,6 +25,8 @@ struct LameEngine {
     int    (*set_num_channels)(lame_global_flags *, int);
     int    (*set_brate)(lame_global_flags *, int);
     int    (*set_quality)(lame_global_flags *, int);
+    /* SuperLAME's patch to LAME 4.1 (patches/lame41-cbr-keep-bit-budget.diff). */
+    int    (*set_cbr_keep_bit_budget)(lame_global_flags *, int);
     int    (*set_mode)(lame_global_flags *, MPEG_mode);
     int    (*set_VBR)(lame_global_flags *, vbr_mode);
     int    (*set_VBR_mean_bitrate_kbps)(lame_global_flags *, int);

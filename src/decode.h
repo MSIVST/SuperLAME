@@ -70,6 +70,13 @@ inline bool DecodeMp3(const std::vector<unsigned char> &mp3,
         ret = mpg123_decode(mh, nullptr, 0, out.data(), out.size(), &done);
     }
 
+    // NEED_MORE is also the normal end of a feed. For a tagged stream the
+    // declared frame count distinguishes a short read from a complete decode.
+    if (haveFormat && ret == MPG123_NEED_MORE &&
+        mpg123_tellframe64(mh) < mpg123_framelength64(mh)) {
+        fprintf(stderr, "truncated MP3: fewer frames than declared\n");
+        mpg123_delete(mh); return false;
+    }
     mpg123_delete(mh);
 
     if (!haveFormat || pcm.empty() || (ret != MPG123_DONE && ret != MPG123_NEED_MORE)) return false;
