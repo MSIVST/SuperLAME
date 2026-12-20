@@ -7,14 +7,16 @@ See the [build instructions](docs/BUILDING.md) for the source layout.
 | Component | Version | License | Vendored? | Role |
 |-----------|---------|---------|-----------|------|
 | [LAME](https://lame.sourceforge.io/) | 4.1 | LGPL v2 | no | MP3 encoder core (libmp3lame) |
+| [FLAME](https://github.com/marcoarment/flame) (Marco Arment, for Forecast) | `cbr_keep_bit_budget` only | LGPL v2+ | **yes** (`patches/`) | CBR bit-budget preservation in LAME |
 | [mpg123 / libmpg123](https://www.mpg123.de/) | 1.34.1 | LGPL v2.1 | no | MP3 decoder (--decode) |
 | [r8brain-free-src](https://github.com/avaneev/r8brain-free-src) | `e71c31bf320f84210bb4bdcb57e296c39ce940f9` | MIT | no | high-quality sample-rate conversion |
 | [dr_flac](https://github.com/mackron/dr_libs) | v0.13.4 | public domain / MIT-0 | **yes** (`dr_flac/`) | FLAC input decoder |
 | [fre:ac / BoCA "SuperFast"](https://github.com/enzo1982/BoCA) | 2018 pre3 + BoCA fixes | GPL v2+ | no (ported) | parallel bit-reservoir repacker |
 
 The build applies the CBR patch in `patches/lame41-cbr-keep-bit-budget.diff`
-to a copy of LAME 4.1. Its option and approach follow
-[FLAME](https://github.com/marcoarment/flame).
+to a copy of LAME 4.1. The patch is adapted from
+[FLAME](https://github.com/marcoarment/flame), including the option name and the
+change to the quantization loop.
 
 Because the SuperFast-derived repacker is GPL v2+, the **combined work is GPL
 v2 or later**. If you distribute a built binary, you must make the complete

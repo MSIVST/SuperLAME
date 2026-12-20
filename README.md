@@ -16,7 +16,9 @@ It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.34.1.
 
 ## What's in the box
 
-- **Encoder:** LAME 4.1 with the upstream fix for bug #516 and CBR bit-budget preservation.
+- **Encoder:** LAME 4.1 with the upstream fix for bug #516 and CBR bit-budget
+  preservation adapted from [FLAME](https://github.com/marcoarment/flame),
+  Marco Arment's modified LAME for Forecast.
 - **SuperFast MT:** parallel-instance encoding + bit-reservoir repacker
   (ported from fre:ac/BoCA, GPL), with a self-healing fallback that guarantees
   valid output.
@@ -192,6 +194,7 @@ benchmarked on real hardware.
 
 **GPL v2 or later.** This combines
 [LAME](https://lame.sourceforge.io/) (LGPL),
+a CBR change adapted from [FLAME](https://github.com/marcoarment/flame) (LGPL v2+),
 [mpg123](https://www.mpg123.de/) (LGPL),
 [r8brain-free-src](https://github.com/avaneev/r8brain-free-src) (MIT),
 [dr_flac](https://github.com/mackron/dr_libs) (public domain / MIT-0), and code
