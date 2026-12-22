@@ -38,7 +38,7 @@
 - Regression suite: 184 passed, 0 failed.
 - LAME 4.1 reference parity: 42 passed, 0 failed.
 - ODAQ objective parity: 132 encodes, 0 desyncs, 0 failures, worst ST-vs-MT
-  difference −61.781 dB.
+  difference -61.781 dB.
 - SQAM: 350 encodes, 0 desyncs, 0 failures, 0 low-bitrate length mismatches.
 - FLAC conformance (IETF CELLAR): 60/60 exact sample matches vs ffmpeg, 0 crashes.
 - Malformed-input fuzzing: 2,055 cases (1,535 standard + 520 extended), 0 crashes.
@@ -133,7 +133,7 @@
   `tests/lame41_parity.ps1`. libmpg123 1.34 needs CMake 3.27 or newer, and its
   library is now `libmpg123.lib`.
 
-## v1.1.2 — Encoder settings, output protection, and MP3 decoding
+## v1.1.2 -- Encoder settings, output protection, and MP3 decoding
 
 - Accept fractional VBR qualities from 0 to 9.999 in both forms, such as
   `-V3.3` and `-V 3.3`. In automatic sample-rate mode, workers use the VBR
@@ -159,7 +159,7 @@
 - All 350 SQAM encodes completed. Eight additional low-bitrate cases had
   identical single-thread and multithread coded-frame counts.
 - The ODAQ suite completed 132 encodes across 44 reference inputs. The largest
-  measured single-thread versus multithread RMS difference was −59.192 dB.
+  measured single-thread versus multithread RMS difference was -59.192 dB.
 - The parser accepted all 10,000 thousandth-step VBR settings in both argument
   forms. Across nine sample rates, 77 single-thread MP3s matched native LAME
   byte for byte. In the 49 cases requiring resampling, the output sample
@@ -168,7 +168,7 @@
 - The foobar2000 pipe and temporary-file parameters were tested by invoking
   the executable directly. The reported exit code 516 was not reproduced.
 
-## v1.1.1 — Low-bitrate multithreaded length and seam-retry fix
+## v1.1.1 -- Low-bitrate multithreaded length and seam-retry fix
 
 Frontend-only correctness release; the four CPUID-dispatched encoder engine
 libraries are unchanged.
@@ -236,14 +236,14 @@ Release validation:
 - Lossless-format conformance: 0 crashes; two documented uncommon-stream
   limitations are unchanged from v1.1.0
 
-## v1.1.0 — 1.8–1.9x faster multithreading, --bench mode, FLAC hardening
+## v1.1.0 -- 1.8-1.9x faster multithreading, --bench mode, FLAC hardening
 
 Frontend-only changes; the four engine libraries are untouched. Output is
 byte-identical to v1.0.3 for every configuration. Regression suite: 42/42
 (35 existing + 7 new --bench tests); SQAM 350 encodes and ODAQ 132 encodes
-clean; input fuzzer 920/920 (up from 919/920 — see fix 3).
+clean; input fuzzer 920/920 (up from 919/920 -- see fix 3).
 
-### 1. Worker handoffs no longer sleep-poll (1.8–1.9x faster MT encodes)
+### 1. Worker handoffs no longer sleep-poll (1.8-1.9x faster MT encodes)
 
 **Symptom:** multithreaded encodes were roughly half the speed they should
 have been at every thread count.
@@ -261,7 +261,7 @@ t16 7.2s -> 3.9s. Output verified byte-identical to v1.0.3.
 
 ### 2. New `--bench[=N]` benchmark mode
 
-Encodes fully in RAM and writes nothing (an output file is optional —
+Encodes fully in RAM and writes nothing (an output file is optional --
 giving one keeps the result, byte-identical to a normal encode). Reports a
 stage split (read / resample / encode) and a parseable line carrying both
 clocks, always labeled: `play/wall` (honest multithreaded throughput),
@@ -269,7 +269,7 @@ clocks, always labeled: `play/wall` (honest multithreaded throughput),
 (cpu/wall parallel efficiency). `--bench=N` repeats the encode on the
 in-RAM audio and reports wall min/median/mean (run 1 is warmup, discarded;
 CPU figures come from the fastest run). Pipe input labels read time
-`n/a (pipe)` — that stage would measure the upstream producer. Design
+`n/a (pipe)` -- that stage would measure the upstream producer. Design
 record: `docs/BENCHPLAN.md`.
 
 ### 3. FLAC allocation bomb (fuzzer-found hang)
@@ -297,14 +297,14 @@ sources to 16-bit unless `-c:a pcm_s24le`/`pcm_f32le` is pinned. The
 regression suite gains a --bench section (I); `tests/regression.ps1` is now
 42 checks.
 
-## v1.0.3 — stdout/piping fixes and honest CPU reporting
+## v1.0.3 -- stdout/piping fixes and honest CPU reporting
 
 A piping audit prompted by user reports. Frontend-only changes; the four engine
 libraries are untouched. Regression suite: 35/35.
 
 ### 1. Encoding to stdout gave no status output
 
-**Symptom:** `superlame -b 320 in.wav - > out.mp3` ran completely silent — no
+**Symptom:** `superlame -b 320 in.wav - > out.mp3` ran completely silent -- no
 banner, no progress, no summary. Stock LAME shows its console output in this
 case.
 
@@ -332,11 +332,11 @@ redirect form (`< in.mp3`, seekable) was always correct.
 
 **Cause:** the MP3 reader sized its buffer by seeking to end-of-file.
 On a Windows pipe that seek can *appear to succeed* with a bogus small
-size — worse than failing, because the short read then looks like a
+size -- worse than failing, because the short read then looks like a
 complete file. (The encode-side reader already special-cased stdin;
 the decode-side reader predated it and never got the guard.)
 
-**Fix:** stdin is now always read to EOF, never sized by seek — same
+**Fix:** stdin is now always read to EOF, never sized by seek -- same
 pattern for audio input, `--decode` input, and `--ti` album art (a piped
 cover now works and produces a byte-identical MP3; art and audio both on
 stdin fails with a clear error). Piped decode output is byte-identical
@@ -345,17 +345,17 @@ to the seekable cases.
 ### 3. Engine banner didn't identify the CPU
 
 **Symptom:** an AVX-512 machine reported the engine as
-`znver4 (AVX-512, unverified)` — a static label that neither names the
+`znver4 (AVX-512, unverified)` -- a static label that neither names the
 actual CPU nor explains the choice; `--longhelp` implied *any* AVX-512
 CPU maps to znver4.
 
-**Fix:** the probe now exposes a human CPU description — vendor, Zen
+**Fix:** the probe now exposes a human CPU description -- vendor, Zen
 generation and usable ISA (`AMD Zen 4 (family 0x19, AVX-512)`,
-`Intel (AVX-512)`, …). `--version` prints it as a `cpu :` line next to
-`active :`; verbose encodes print `Engine: … CPU: …`. The engine display
+`Intel (AVX-512)`, ...). `--version` prints it as a `cpu :` line next to
+`active :`; verbose encodes print `Engine: ... CPU: ...`. The engine display
 names drop the "unverified" clutter, and the `--longhelp` table now states
-the real mapping (Zen 5 → znver5, Zen 4 + other AVX-512 CPUs → znver4,
-Zen 1-3 / any AVX2+FMA+BMI2 → znver3, else SSE2). Within AMD family 0x19,
+the real mapping (Zen 5 -> znver5, Zen 4 + other AVX-512 CPUs -> znver4,
+Zen 1-3 / any AVX2+FMA+BMI2 -> znver3, else SSE2). Within AMD family 0x19,
 usable AVX-512 distinguishes Zen 4 from Zen 3, so the description always
 matches what the dispatcher can actually use.
 
@@ -378,16 +378,16 @@ AVX-512 tiers.
 - `--longhelp` gained a `STDIN / STDOUT ("-")` section; README's input
   bullet expanded: status output is on stderr, output is assembled in RAM
   (complete Xing tag on stdout; no streaming), and **legacy Windows
-  PowerShell 5.x corrupts binary `>` redirection** — use PowerShell 7+,
+  PowerShell 5.x corrupts binary `>` redirection** -- use PowerShell 7+,
   cmd.exe, or a filename there.
 
 **Verified:** regression suite 35/35; full pipe matrix (WAV/AIFF/FLAC piped
 in, MP3 to stdout, decode from pipe/redirect/file, two-process
 encode-to-decode chain, piped 96 kHz hi-res through the parallel resampler at
-`-t1`/`-t16`, piped album art) — every pipe path byte-identical to its file
+`-t1`/`-t16`, piped album art) -- every pipe path byte-identical to its file
 equivalent; `--quiet` behavior unchanged.
 
-## v1.0.2 — crash, resampler-seam and rate-decision fixes (source audit 2026-07)
+## v1.0.2 -- crash, resampler-seam and rate-decision fixes (source audit 2026-07)
 
 A source audit found three user-visible bugs (all reproduced, all fixed) plus
 several robustness gaps. Frontend-only changes; the four engine libraries are
@@ -395,8 +395,8 @@ untouched. Regression suite extended from 28 to 35 cases (all pass).
 
 ### 1. Multithreaded encode of very short inputs crashed (heap corruption)
 
-**Symptom:** `-t ≥ 2` on an input holding 1..3 full MPEG-1 frames (1152–4607
-samples @ 44.1/48/32 kHz; up to 7×576 at MPEG-2 rates) segfaulted or aborted.
+**Symptom:** `-t >= 2` on an input holding 1..3 full MPEG-1 frames (1152-4607
+samples @ 44.1/48/32 kHz; up to 7x576 at MPEG-2 rates) segfaulted or aborted.
 Single-thread was fine.
 
 **Cause:** `EncodeFrames`' flush accounting `framesProcessed += framesToProcess
@@ -413,11 +413,11 @@ bit-identical with the single-thread encode.
 
 **Symptom:** any resample whose ratio isn't a clean integer family conversion
 (`--resample 48` from 44.1 kHz, `--resample 44.1` from 48 kHz, low-bitrate
-auto-downsamples like 44.1→32/24/16/12/8 kHz) produced audio with every
-parallel chunk time-shifted by a sub-sample offset — up to **−26 dBFS** error
-vs the correct output (−12.7 dBFS at 44.1→16 kHz), with a waveform
-discontinuity at every chunk seam. Integer-family conversions (88.2→44.1,
-96→48, DXD 8:1 — everything in the test corpora) were exact, which is how it
+auto-downsamples like 44.1->32/24/16/12/8 kHz) produced audio with every
+parallel chunk time-shifted by a sub-sample offset -- up to **-26 dBFS** error
+vs the correct output (-12.7 dBFS at 44.1->16 kHz), with a waveform
+discontinuity at every chunk seam. Integer-family conversions (88.2->44.1,
+96->48, DXD 8:1 -- everything in the test corpora) were exact, which is how it
 went unnoticed.
 
 **Cause:** each thread's output-placement `padOutStart = i0*dstRate/srcRate`
@@ -425,14 +425,14 @@ truncates unless `i0*dstRate` is divisible by `srcRate`.
 
 **Fix:** each chunk's padded input start is snapped to the exact-alignment
 grid (`i0 -= i0 % (srcRate/gcd(srcRate,dstRate))`). Measured worst error after
-the fix: **−297 dBFS** (double-precision floor) on all previously-broken
+the fix: **-297 dBFS** (double-precision floor) on all previously-broken
 ratios; family ratios unchanged.
 
 ### 3. Mono inputs got the stereo auto-downsample decision
 
 **Symptom:** a mono file at e.g. CBR 96 was resampled to 32 kHz although LAME
 keeps mono at 44.1 kHz at that bitrate (mono has twice the per-channel budget).
-Needless bandwidth loss — and the pointless 44.1→32 conversion also hit bug 2.
+Needless bandwidth loss -- and the pointless 44.1->32 conversion also hit bug 2.
 
 **Cause:** `ProbeLameOutRate` ran before `cfg.channels` was bound to the real
 input, so the probe always asked LAME with the default 2 channels.
@@ -448,7 +448,7 @@ stock LAME in both cases).
   a joinable `std::thread`, aborting before the error message printed. The
   single-thread self-heal re-encode is now also covered by the OOM handler.
 - `SuperRepacker::UpdateInfoTag` no longer writes past the Xing frame vector
-  for small-frame layouts (MPEG-1 stereo CBR ≤ 56 kbps); fields that don't fit
+  for small-frame layouts (MPEG-1 stereo CBR <= 56 kbps); fields that don't fit
   are dropped deterministically (emitted bytes unchanged).
 - `--decode` now reports write failures (disk full) instead of exiting 0, and
   refuses >4 GB WAV output instead of writing a wrapped RIFF header; the
@@ -465,31 +465,31 @@ stock LAME in both cases).
 byte-identical output on unaffected paths (normal-length MT encodes, ST
 encodes, integer-family resamples).
 
-## v1.0.1 — MP3 correctness fixes (multithreaded downsampling + cover art)
+## v1.0.1 -- MP3 correctness fixes (multithreaded downsampling + cover art)
 
-Two independent bugs were found via a FLAC → MP3 encode that played "off-time"
+Two independent bugs were found via a FLAC -> MP3 encode that played "off-time"
 and skipped in some players. Both are fixed; the frontend and the four engines
 were rebuilt.
 
 ### 1. Multithreaded encoding dropped ~6.6% of audio whenever LAME downsampled
 
 **Symptom:** an MT (`-t >1`) encode was noticeably shorter than the source
-(e.g. a 5:44 track came out 5:21) — but only when the output sample rate differed
+(e.g. a 5:44 track came out 5:21) -- but only when the output sample rate differed
 from the input. That happens on the high VBR levels (`-V7/-V8/-V9` auto-drop to
 32/24/22.05 kHz) and at low CBR/ABR bitrates. Single-thread was always correct.
 
 **Cause:** the SuperFast overlap accounting assumes **1 input frame == 1 output
 frame** across chunk seams. SuperLAME already resamples non-MP3 rates with
-r8brain *before* chunking so this holds — but the pre-resample step was skipped
+r8brain *before* chunking so this holds -- but the pre-resample step was skipped
 for VBR (`targetKbps == 0` short-circuited the rate logic), letting LAME's
 **internal** per-frame resampler run *inside each worker*. Once input and output
 frame counts diverge, each chunk silently loses `overlap` output frames
-(~`overlap/blockSize` ≈ 6.25%), accumulating to seconds of missing audio.
+(~`overlap/blockSize` ~ 6.25%), accumulating to seconds of missing audio.
 
 **Fix:**
 - The frontend now **probes LAME** (`ProbeLameOutRate`) for the exact output rate
   it would choose for the given CBR/ABR/VBR config, and pre-resamples the whole
-  stream to that rate with r8brain — for VBR as well as CBR/ABR. This inherits
+  stream to that rate with r8brain -- for VBR as well as CBR/ABR. This inherits
   LAME's real downsample decision instead of approximating it.
 - Each worker now sets `out_samplerate == in_samplerate`, so LAME's internal
   resampler can **never** run inside a worker (a hard guarantee of the 1:1
@@ -508,7 +508,7 @@ whole ID3 tag could be rejected and the decoder desynced into the JPEG bytes.
 **Cause:** SuperLAME emits ID3v2.4 tags, but stock LAME writes per-frame size
 fields as raw 32-bit big-endian values (valid only in ID3v2.3). ID3v2.4 requires
 28-bit **synchsafe** sizes. Text frames (< 128 bytes) were unaffected, but a
-large APIC (e.g. a 736 KB JPEG) produced a size with high bits set — which
+large APIC (e.g. a 736 KB JPEG) produced a size with high bits set -- which
 libmpg123 flags as `non-syncsafe size of APIC frame`.
 
 **Fix:** frame-size fields (comment, text, WXXX, APIC) are now written synchsafe
