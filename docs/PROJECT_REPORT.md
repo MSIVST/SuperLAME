@@ -224,9 +224,9 @@ misleading scaling timings. Use a large first-touch input (e.g. a 440 MB album).
 - **`znver4`/`znver5` engines are UNVERIFIED** — built but never executed on real
   Zen 4/5 hardware. Auto-selector only picks them on an AVX-512 CPU; forcing one
   on a CPU that lacks the ISA warns + falls back.
-- **FLAC limits (dr_flac):** up to 24-bit only; 32-bit-per-sample FLAC and a few
-  unusual streams (mid-stream rate/channel changes, extreme Rice partition orders)
-  are refused or partially decoded with a clear message. Standard FLAC (any
+- **FLAC limits (dr_flac):** up to 24-bit only; 32-bit-per-sample FLAC and
+  streams that change rate, channels or bit depth midway are refused with a clear
+  message, as is any file that is damaged or shorter than its header says. Standard FLAC (any
   blocksize/predictor order, hi-res to 384 kHz, mono/stereo) fully supported.
 - **Input formats:** WAV/AIFF/FLAC only. `.tak`, `.wv` (WavPack, evaluated and
   deliberately skipped), etc. are refused cleanly. (Minor cosmetic: the refusal

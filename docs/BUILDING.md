@@ -1,8 +1,8 @@
-# Build SuperLAME 1.2.0 on Windows x64
+# Build SuperLAME 1.2.1 on Windows x64
 
 ## 1. Extract the source archive
 
-Download `SuperLAME-1.2.0-source.zip` from the GitHub release. Extract it and
+Download `SuperLAME-1.2.1-source.zip` from the GitHub release. Extract it and
 open PowerShell in the directory that contains the following four folders.
 
 | Folder | Contents |
@@ -46,14 +46,14 @@ $env:MT = 'SuperLAME/src'
 $bash = "$env:ProgramFiles\Git\bin\bash.exe"
 & $bash SuperLAME/build/build_dispatch.sh
 & $bash SuperLAME/build/build_final.sh
-.\build\final\SuperLAME-1.2.0.exe --version
+.\build\final\SuperLAME-1.2.1.exe --version
 ```
 
 The first script builds the SSE2, Zen 3, Zen 4, and Zen 5 encoder libraries.
 The second links them with libmpg123 and the frontend. It also creates
 `build/final/superlame-mt.exe` for the test scripts. Check that the resource
 compiler reports success and that the executable's Windows file version is
-`1.2.0`.
+`1.2.1`.
 
 ## 5. Run the tests
 

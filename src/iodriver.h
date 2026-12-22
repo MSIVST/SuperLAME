@@ -31,6 +31,7 @@ public:
     int64_t GetSize() const { return (int64_t) data.size(); }
 
     void Seek(int64_t p) { pos = (size_t) p; }
+    void Reserve(size_t n) { data.reserve(n); }
 
     /* Write n bytes at cursor, overwriting existing data and extending as
      * needed. Advances cursor. Returns n. */

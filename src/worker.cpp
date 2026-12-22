@@ -50,6 +50,9 @@ SuperWorker::SuperWorker(const EncoderConfig &config, bool parallel) : parallel(
 
     frameSize     = eng->get_framesize(context);
     maxPacketSize = (int) (frameSize * 1.25 + 7200);
+    encodeScratch.resize(maxPacketSize);
+    packetBuffer.reserve(128 * 1024);
+    packetSizes.reserve(160);
 }
 
 SuperWorker::~SuperWorker() {
@@ -79,19 +82,17 @@ void SuperWorker::Run() {
 
         workerMutex.lock();
 
-        packetBuffer.resize(0);
+        packetBuffer.clear();
         packetSizes.clear();
 
-        int samplesLeft    = (int) (samplesBuffer.size() / sampleBytes);
+        int samplesLeft    = inputSamples;
         int samplesPerFrame = frameSize * channels;
         int framesProcessed = 0;
+        unsigned char *mp3out = encodeScratch.data();
 
         while (flush || samplesLeft >= samplesPerFrame) {
-            packetBuffer.resize(packetBuffer.size() + maxPacketSize);
-
             int dataLength = 0;
-            unsigned char *mp3out = packetBuffer.data() + packetBuffer.size() - maxPacketSize;
-            unsigned char *chunk  = samplesBuffer.data() + (size_t) framesProcessed * samplesPerFrame * sampleBytes;
+            const unsigned char *chunk = inputPtr + (size_t) framesProcessed * samplesPerFrame * sampleBytes;
 
             if (samplesLeft > 0) {
                 if (useFloat) {
@@ -119,13 +120,13 @@ void SuperWorker::Run() {
                 /* LAME refused the call (4.1 keeps an internal error sticky).
                  * Keep nothing of it; the encoder reports the error and stops. */
                 lameError = dataLength;
-                packetBuffer.resize(packetBuffer.size() - maxPacketSize);
                 break;
             }
-            packetBuffer.resize(packetBuffer.size() - maxPacketSize + dataLength);
-
             if (samplesLeft < 0 && dataLength == 0) break;
-            if (dataLength > 0) packetSizes.push_back(dataLength);
+            if (dataLength > 0) {
+                packetBuffer.insert(packetBuffer.end(), mp3out, mp3out + dataLength);
+                packetSizes.push_back(dataLength);
+            }
 
             framesProcessed++;
             samplesLeft -= samplesPerFrame;
@@ -133,12 +134,12 @@ void SuperWorker::Run() {
 
         /* Flush at the end of each block in parallel mode. */
         if (parallel && lameError == 0) {
-            packetBuffer.resize(packetBuffer.size() + maxPacketSize);
-            int dataLength = eng->encode_flush_nogap(
-                context, packetBuffer.data() + packetBuffer.size() - maxPacketSize, maxPacketSize);
+            int dataLength = eng->encode_flush_nogap(context, mp3out, maxPacketSize);
             if (dataLength < 0) { lameError = dataLength; dataLength = 0; }
-            packetBuffer.resize(packetBuffer.size() - maxPacketSize + dataLength);
-            if (dataLength > 0) packetSizes.push_back(dataLength);
+            if (dataLength > 0) {
+                packetBuffer.insert(packetBuffer.end(), mp3out, mp3out + dataLength);
+                packetSizes.push_back(dataLength);
+            }
         }
 
         workerMutex.unlock();
@@ -154,7 +155,10 @@ void SuperWorker::Run() {
 void SuperWorker::Encode(const unsigned char *buffer, int offset, int size, bool last) {
     workerMutex.lock();
     samplesBuffer.resize((size_t) size * sampleBytes);
-    memcpy(samplesBuffer.data(), buffer + (size_t) offset * sampleBytes, (size_t) size * sampleBytes);
+    if (size > 0)
+        memcpy(samplesBuffer.data(), buffer + (size_t) offset * sampleBytes, (size_t) size * sampleBytes);
+    inputPtr     = samplesBuffer.data();
+    inputSamples = size;
     workerMutex.unlock();
 
     {
@@ -165,19 +169,31 @@ void SuperWorker::Encode(const unsigned char *buffer, int offset, int size, bool
     signalCV.notify_all();
 }
 
-void SuperWorker::TakeResults(std::vector<unsigned char> &samples, std::vector<unsigned char> &packets,
-                              std::vector<int> &sizes) {
+void SuperWorker::EncodeRef(const unsigned char *buffer, int offset, int size, bool last) {
+    workerMutex.lock();
+    inputPtr     = buffer + (size_t) offset * sampleBytes;
+    inputSamples = size;
+    workerMutex.unlock();
+
+    {
+        std::lock_guard<std::mutex> lock(signalMutex);
+        flush   = last;
+        process = true;
+    }
+    signalCV.notify_all();
+}
+
+void SuperWorker::TakeResults(std::vector<unsigned char> &packets, std::vector<int> &sizes) {
     std::lock_guard<std::recursive_mutex> lock(workerMutex);
-    samplesBuffer.swap(samples);
     packetBuffer.swap(packets);
     packetSizes.swap(sizes);
     packetBuffer.clear();
     packetSizes.clear();
 }
 
-void SuperWorker::LoadBlock(const std::vector<unsigned char> &samples) {
+void SuperWorker::LoadBlock(const unsigned char *samples, size_t sampleBytesLen) {
     std::lock_guard<std::recursive_mutex> lock(workerMutex);
-    samplesBuffer = samples;
+    samplesBuffer.assign(samples, samples + sampleBytesLen);
     leadBuffer.clear();
 }
 

@@ -4854,10 +4854,10 @@ static drflac_bool32 drflac__decode_samples_with_residual(drflac_bs* bs, drflac_
     }
 
     /*
-    From the FLAC spec:
-      The Rice partition order in a Rice-coded residual section must be less than or equal to 8.
+    SuperLAME change, taken from dr_flac 0.13.5: accept every partition order the 4-bit field can hold.
+    Only the streamable subset limits it to 8. The partitions must divide the block evenly.
     */
-    if (partitionOrder > 8) {
+    if ((blockSize & ((1U << partitionOrder) - 1)) != 0) {
         return DRFLAC_FALSE;
     }
 
@@ -4945,10 +4945,10 @@ static drflac_bool32 drflac__read_and_seek_residual(drflac_bs* bs, drflac_uint32
     }
 
     /*
-    From the FLAC spec:
-      The Rice partition order in a Rice-coded residual section must be less than or equal to 8.
+    SuperLAME change, taken from dr_flac 0.13.5: accept every partition order the 4-bit field can hold.
+    Only the streamable subset limits it to 8. The partitions must divide the block evenly.
     */
-    if (partitionOrder > 8) {
+    if ((blockSize & ((1U << partitionOrder) - 1)) != 0) {
         return DRFLAC_FALSE;
     }
 

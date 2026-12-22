@@ -1,5 +1,48 @@
 # Changelog
 
+## v1.2.1
+
+- Refuse FLAC input that does not decode in full. Damaged, truncated, or
+  mid-stream channel/bit-depth/sample-rate changing FLAC files are rejected
+  before writing output (1.1.2 and 1.2.0 could encode partial audio and exit 0).
+  Verify multithreaded FLAC segment boundaries (falling back to single-threaded
+  decode on cut/joined streams), accept Rice partition orders above 8 (from
+  dr_flac 0.13.5), and reject FLACs exceeding `INT_MAX` samples before decoding.
+- Reject truncated or misaligned AIFF containers and guard 80-bit AIFF sample
+  rates against invalid floats.
+- Gate `znver3`/`znver4`/`znver5` CPUID dispatch on the full ISA feature sets
+  emitted by clang so older Intel AVX2/AVX-512 CPUs fall back safely instead of
+  faulting.
+- Clamp Info-tag `padSamples` to 12 bits, preserve `delaySamples` in `tag[0x8E]`,
+  and guard empty `frameOffsets`.
+- Use `fflush(stdout)` instead of `fclose(stdout)` when `--decode` writes to `-`.
+- Report `missing argument for <flag>` instead of `unknown option` when
+  value-taking flags (`--resample`, `--preset`, `--tt`..`--ti`) omit their value.
+- Encode and resample with significantly lower peak RAM and higher throughput:
+  - Stream seekable WAV, RF64, BW64, and Wave64 files directly from `FILE*`
+    without a full-file raw buffer copy (and update the RAM preflight to match).
+  - Resample in bounded, cache-line-aligned slices per thread (eliminating false
+    sharing), honor `-t` during resampling, and dispatch `r8brain` between
+    `-O3` SSE2 and AVX2/FMA translation units via CPUID.
+  - Borrow immutable input PCM directly in workers (`EncodeRef`) and queue
+    pointers instead of copying PCM blocks into the repack queue; reuse worker
+    encode scratch, repack buffers, and pre-reserve output buffers (`MemDriver`
+    and `--decode` PCM).
+  - Parallelize OS page faults for float buffers (`NoInitAlloc`) in MT FLAC
+    decode and resampling.
+- Credit FLAME, r8brain, and dr_flac in `--about`, `--license`, `README.md`,
+  and `THIRD-PARTY.md`.
+
+### Release verification
+
+- Regression suite: 184 passed, 0 failed.
+- LAME 4.1 reference parity: 42 passed, 0 failed.
+- ODAQ objective parity: 132 encodes, 0 desyncs, 0 failures, worst ST-vs-MT
+  difference −61.781 dB.
+- SQAM: 350 encodes, 0 desyncs, 0 failures, 0 low-bitrate length mismatches.
+- FLAC conformance (IETF CELLAR): 60/60 exact sample matches vs ffmpeg, 0 crashes.
+- Malformed-input fuzzing: 2,055 cases (1,535 standard + 520 extended), 0 crashes.
+
 ## v1.2.0
 
 - Read RF64, BW64 and Sony Wave64 with the same PCM and float conversion as

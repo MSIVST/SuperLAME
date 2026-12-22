@@ -34,6 +34,14 @@ for s in mp3frame repacker worker main lame_dispatch; do
     echo "FAILED: $s.cpp"; head -25 "$OUT/$s.err"; fail=1
   fi
 done
+# r8brain resampler: two -O3 TUs (SSE2 baseline + AVX2/FMA), dispatched by CPUID.
+R8FLAGS="-std=c++17 -O3 $CRT $HARDEN -I$MT -I$LAMEINC -I$MPG123INC -I$R8BRAIN -Wall -Wno-unused-parameter"
+if ! clang++ $R8FLAGS -march=x86-64 -c "$MT/resample_sse2.cpp" -o "$OUT/resample_sse2.o" 2>"$OUT/resample_sse2.err"; then
+  echo "FAILED: resample_sse2.cpp"; head -25 "$OUT/resample_sse2.err"; fail=1
+fi
+if ! clang++ $R8FLAGS -march=x86-64 -mavx2 -mfma -c "$MT/resample_avx2.cpp" -o "$OUT/resample_avx2.o" 2>"$OUT/resample_avx2.err"; then
+  echo "FAILED: resample_avx2.cpp"; head -25 "$OUT/resample_avx2.err"; fail=1
+fi
 [ $fail -eq 1 ] && { echo "compile failed"; exit 1; }
 
 # dr_flac implementation: one C TU (~530KB header). Portable (runtime SIMD),
@@ -57,12 +65,12 @@ else
   echo "  [res] llvm-rc not found; building without icon"
 fi
 
-EXENAME="SuperLAME-1.2.0.exe"
+EXENAME="SuperLAME-1.2.1.exe"
 echo "=== Linking $EXENAME (four engines) ==="
 # LAME 4.1's run-time CPU test (__builtin_cpu_supports) needs compiler-rt's __cpu_model.
 RTLIB="$(clang --rtlib=compiler-rt -print-libgcc-file-name)"
 SYSLIBS="-Xlinker /guard:cf -lshlwapi -lshell32 -Xlinker /nodefaultlib:libucrt.lib -Xlinker /nodefaultlib:libcmt.lib"
-clang++ $CXXFLAGS "$OUT"/mp3frame.o "$OUT"/repacker.o "$OUT"/worker.o "$OUT"/main.o "$OUT"/lame_dispatch.o "$OUT"/dr_flac_impl.o $RESOBJ \
+clang++ $CXXFLAGS "$OUT"/mp3frame.o "$OUT"/repacker.o "$OUT"/worker.o "$OUT"/main.o "$OUT"/lame_dispatch.o "$OUT"/resample_sse2.o "$OUT"/resample_avx2.o "$OUT"/dr_flac_impl.o $RESOBJ \
   "$ZV5" "$ZV4" "$L3V" "$LSSE" "$MPG123LIB" "$RTLIB" $SYSLIBS -o "$OUT/$EXENAME" 2>"$OUT/link.err" \
   && echo "LINK OK: $OUT/$EXENAME" \
   || { echo "LINK FAILED:"; grep -iE 'error|unresolved|multiply' "$OUT/link.err" | head -25; exit 1; }

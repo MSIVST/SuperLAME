@@ -61,16 +61,19 @@ bool SuperRepacker::UpdateInfoTag(std::vector<u8> &frame, int64_t totalSamples) 
     tag[0x0F] =  bytes        & 0xFF;
 
     /* Write TOC. */
-    for (int i = 0; i < 100; i++) {
-        uint32_t off = frameOffsets[(size_t) ((int64_t) frameOffsets.size() * i / 100)];
-        tag[0x10 + i] = (u8) std::min((int64_t) 255, (int64_t) std::floor(256.0 * off / bytes));
+    if (!frameOffsets.empty() && bytes > 0) {
+        for (int i = 0; i < 100; i++) {
+            uint32_t off = frameOffsets[(size_t) ((int64_t) frameOffsets.size() * i / 100)];
+            tag[0x10 + i] = (u8) std::min((int64_t) 255, (int64_t) std::floor(256.0 * off / bytes));
+        }
     }
 
-    /* Set pad samples. */
+    /* Set pad samples (12-bit unsigned field; preserve delaySamples in upper 4 bits of 0x8E). */
     int delaySamples = (tag[0x8D] << 4) | ((tag[0x8E] & 0xF0) >> 4);
-    int padSamples   = frames * (GetMode(frame.data()) == 3 ? 1152 : 576) - totalSamples - delaySamples;
-    tag[0x8E] |= padSamples >> 8;
-    tag[0x8F]  = padSamples & 0xFF;
+    int64_t pad      = (int64_t) frames * (GetMode(frame.data()) == 3 ? 1152 : 576) - totalSamples - delaySamples;
+    int padSamples   = (int) std::clamp<int64_t>(pad, 0, 4095);
+    tag[0x8E] = (u8) ((tag[0x8E] & 0xF0) | ((padSamples >> 8) & 0x0F));
+    tag[0x8F] = (u8) (padSamples & 0xFF);
 
     /* Set byte count (Info field). */
     tag[0x94] =  bytes >> 24;
@@ -78,15 +81,17 @@ bool SuperRepacker::UpdateInfoTag(std::vector<u8> &frame, int64_t totalSamples) 
     tag[0x96] = (bytes >>  8) & 0xFF;
     tag[0x97] =  bytes        & 0xFF;
 
-    /* Calculate music CRC over all audio after the info frame. */
-    driver->Seek(offset + GetFrameSize(frame.data()));
-    std::vector<u8> buffer(256 * 1024);
-    int64_t bytesLeft = driver->GetSize() - driver->GetPos();
+    /* Calculate music CRC over all audio after the info frame (zero-copy). */
+    const auto &all = driver->Bytes();
+    const size_t start = (size_t) offset + (size_t) GetFrameSize(frame.data());
     unsigned short musicCRC = 0x0000;
-    while (bytesLeft) {
-        int got = driver->ReadData(buffer.data(), (int) std::min(bytesLeft, (int64_t) (256 * 1024)));
-        musicCRC = MusicCRC16(buffer.data(), got, musicCRC);
-        bytesLeft -= got;
+    if (start < all.size()) {
+        size_t pos = start;
+        while (pos < all.size()) {
+            long chunk = (long) std::min<size_t>(all.size() - pos, (size_t) 1 << 28);
+            musicCRC = MusicCRC16(all.data() + pos, chunk, musicCRC);
+            pos += (size_t) chunk;
+        }
     }
     tag[0x98] = musicCRC >> 8;
     tag[0x99] = musicCRC & 0xFF;
@@ -103,7 +108,12 @@ bool SuperRepacker::UpdateInfoTag(std::vector<u8> &frame, int64_t totalSamples) 
 
 bool SuperRepacker::UnpackFrames(const std::vector<u8> &data,
                                  std::vector<u8> &packets, std::vector<int> &packetSizes) {
-    std::vector<u8> main;
+    unpackMain.clear();
+    if (unpackMain.capacity() < data.size()) unpackMain.reserve(data.size());
+    packets.clear();
+    if (packets.capacity() < data.size() + 4096) packets.reserve(data.size() + 4096);
+    packetSizes.clear();
+    std::vector<u8> &main = unpackMain;
 
     for (int n = 0; n < (int) data.size(); n++) {
         if (!IsValidFrame(data.data() + n)) continue;

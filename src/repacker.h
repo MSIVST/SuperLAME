@@ -24,6 +24,7 @@ private:
 
     std::vector<u8>       frameBuffer;
     std::vector<uint32_t> frameOffsets;
+    std::vector<u8>       unpackMain;
 
     bool FillReservoir(int threshold = 0);
     bool IncreaseReservoir(int bytes, u8 *reference, int depth = 0);

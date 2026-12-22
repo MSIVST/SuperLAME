@@ -44,12 +44,16 @@ private:
     int                     frameSize;
     int                     maxPacketSize;
 
-    /* Interleaved samples as raw bytes (short or float per sampleBytes). Raw
-     * storage keeps the chunking math identical for both element types. */
+    /* Interleaved samples as raw bytes (short or float per sampleBytes).
+     * EncodeRef() borrows the caller's immutable input directly (zero-copy);
+     * Encode() / LoadBlock() own a mutable copy in samplesBuffer (for ReEncode). */
+    const unsigned char       *inputPtr = nullptr;
+    int                        inputSamples = 0;
     std::vector<unsigned char> samplesBuffer;
     /* The block's audio before samplesBuffer, dropped by earlier ReEncode()
      * calls on this block: the lead-in for the next one. */
     std::vector<unsigned char> leadBuffer;
+    std::vector<unsigned char> encodeScratch;
     std::vector<unsigned char> packetBuffer;
     std::vector<int>        packetSizes;
 
@@ -79,8 +83,10 @@ public:
     void Start();
 
     /* offset/size are in SAMPLES (not bytes); buffer is raw interleaved samples
-     * of the worker's element type (short or float). */
+     * of the worker's element type (short or float). EncodeRef() borrows buffer
+     * without copying (caller must keep it alive until the worker finishes). */
     void Encode(const unsigned char *buffer, int offset, int size, bool last);
+    void EncodeRef(const unsigned char *buffer, int offset, int size, bool last);
     /* Re-encode the current block from frame skipFrames, after dummyFrames of
      * a dummy signal and then leadFrames of the block's audio before that
      * frame, both discarded. Encodes whole frames only: once the last block
@@ -88,13 +94,12 @@ public:
     void ReEncode(int skipFrames, int dummyFrames, int leadFrames);
     void FinishBlock();
 
-    /* Hand the finished block (its input samples and encoded packets) to the
-     * caller by swapping buffers, so this worker can take the next block while
-     * the result waits to be repacked. The caller's buffers are recycled. */
-    void TakeResults(std::vector<unsigned char> &samples, std::vector<unsigned char> &packets,
-                     std::vector<int> &sizes);
+    /* Hand the finished block's encoded packets to the caller by swapping
+     * buffers, so this worker can take the next block while the result waits
+     * to be repacked. The caller's buffers are recycled. */
+    void TakeResults(std::vector<unsigned char> &packets, std::vector<int> &sizes);
     /* Make a block encoded elsewhere this worker's current block, for ReEncode(). */
-    void LoadBlock(const std::vector<unsigned char> &samples);
+    void LoadBlock(const unsigned char *samples, size_t sampleBytesLen);
 
     void GetInfoTag(std::vector<unsigned char> &buffer) const;
 

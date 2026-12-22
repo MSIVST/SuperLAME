@@ -186,19 +186,19 @@ static uint64_t AvailablePhysicalRAM() {
 }
 
 /* Rough peak-RAM estimate for encoding an input of `fileBytes`, at `bits` depth.
- * >16-bit sources expand to float and (if resampling) get double-precision
- * scratch, so the multiplier is larger. Conservative on purpose. */
-static uint64_t EstimatePeakRAM(uint64_t fileBytes, int bits, bool willResample) {
-    /* input buffer (1x) is always held. */
-    double mult = 1.0;
+ * Keep the conservative headroom for rate expansion and encoder buffers.
+ * Resampler scratch itself is bounded independently of track length. */
+static uint64_t EstimatePeakRAM(uint64_t fileBytes, int bits, bool willResample, bool streamedWav = false) {
+    /* Seekable WAV/RF64/BW64/Wave64 streams directly from FILE* without a
+     * full-file raw buffer; FLAC/AIFF/stdin hold the raw file in RAM during load. */
+    double mult = streamedWav ? 0.0 : 1.0;
     if (bits > 16) {
-        /* 24/32-bit -> float samples ~ (32/bits)x the packed data, plus we keep
-         * the raw input during conversion. */
+        /* 24/32-bit -> float samples ~ (32/bits)x the packed data. */
         mult += (bits == 24) ? 4.0 / 3.0 : 1.0;   /* float buffer */
-        if (willResample) mult += 3.0;            /* per-channel double in+out scratch */
+        if (willResample) mult += 1.25;           /* resampled float output */
     } else {
         mult += 1.0;                              /* short samples buffer */
-        if (willResample) mult += 3.0;
+        if (willResample) mult += 1.25;
     }
     mult += 0.35;                                 /* output MP3 (worst-case-ish) */
     return (uint64_t) (fileBytes * mult);
@@ -281,7 +281,7 @@ static bool     g_inputWasFlac = false; /* true if the last ReadWav decoded FLAC
  * times full scale (its MAX_INPUT_SCALE), but only once encoding reaches it.
  * Float input is screened here, with 4.1's message, so such a file is refused
  * before anything is encoded. */
-static bool FloatSamplesEncodable(const std::vector<float> &s) {
+static bool FloatSamplesEncodable(const FloatVec &s) {
     for (float v : s) {
         if (!std::isfinite(v) || v > 4096.0f || v < -4096.0f) {
             fprintf(stderr, "the input holds a sample that is not a number, is infinite, "
@@ -290,6 +290,185 @@ static bool FloatSamplesEncodable(const std::vector<float> &s) {
         }
     }
     return true;
+}
+
+static bool Seek64(FILE *f, uint64_t pos) {
+#ifdef _WIN32
+    return _fseeki64(f, (int64_t) pos, SEEK_SET) == 0;
+#else
+    return fseeko(f, (off_t) pos, SEEK_SET) == 0;
+#endif
+}
+
+/* Stream a seekable WAV/RF64/BW64/Wave64 file directly from FILE* into WavData
+ * without allocating a second full-file raw buffer in RAM. */
+static bool ReadWavFromFile(FILE *f, uint64_t fileSize, const u8 *hdr, size_t hdrLen, WavData &w) {
+    const bool w64 = hdrLen >= 40 && !memcmp(hdr, "riff\x2e\x91\xcf\x11\xa5\xd6\x28\xdb\x04\xc1\x00\x00", 16)
+                     && Wave64Id(hdr + 24, "wave");
+    const bool rf64 = hdrLen >= 12 && (!memcmp(hdr, "RF64", 4) || !memcmp(hdr, "BW64", 4));
+    if (!w64 && (hdrLen < 12 || (!rf64 && memcmp(hdr, "RIFF", 4)) || memcmp(hdr + 8, "WAVE", 4))) {
+        fprintf(stderr, "expected WAV, RF64, BW64, Wave64, AIFF or FLAC input\n"); return false;
+    }
+
+    int fmtTag = 0, bits = 0;
+    bool isFloat = false, haveFmt = false;
+    uint64_t usz = fileSize, p = w64 ? 40 : 12;
+    uint64_t dataSize = 0;
+    uint32_t entries = 0, nextEntry = 0;
+    std::vector<u8> ds64;
+    auto invalid = []() { fprintf(stderr, "truncated or invalid WAV container\n"); return false; };
+    uint64_t extent = 0;
+    if (rf64) {
+        if (usz < 48) return invalid();
+        u8 dsh[8];
+        if (!Seek64(f, 12) || fread(dsh, 1, 8, f) != 8 || memcmp(dsh, "ds64", 4)) return invalid();
+        uint64_t len = rd32(dsh + 4);
+        if (len < 28 || len > usz - 20 || len > (64u << 20)) return invalid();
+        ds64.resize((size_t) len);
+        if (fread(ds64.data(), 1, (size_t) len, f) != (size_t) len) return invalid();
+        entries = rd32(ds64.data() + 24);
+        if (entries > (len - 28) / 12) return invalid();
+        extent   = rd64(ds64.data() + 0);
+        dataSize = rd64(ds64.data() + 8);
+        p = 20 + len + (len & 1);
+    } else {
+        extent = w64 ? rd64(hdr + 16) : rd32(hdr + 4);
+    }
+    if (w64 || rf64 || (extent && extent != UINT32_MAX)) {
+        uint64_t prefix = w64 ? 0 : 8;
+        if (extent > usz - prefix) return invalid();
+        usz = extent + prefix;
+    }
+
+    const unsigned header = w64 ? 24 : 8;
+    while (p + header <= usz) {
+        u8 ck[24];
+        if (!Seek64(f, p) || fread(ck, 1, header, f) != header) return invalid();
+        const bool data = w64 ? Wave64Id(ck, "data") : !memcmp(ck, "data", 4);
+        uint64_t cksz = w64 ? rd64(ck + 16) : rd32(ck + 4);
+        uint64_t body = p + header;
+        if (w64) {
+            if (cksz < header) return invalid();
+            cksz -= header;
+        } else if (rf64 && cksz == UINT32_MAX) {
+            if (data) cksz = dataSize;
+            else {
+                if (nextEntry >= entries) return invalid();
+                const u8 *entry = ds64.data() + 28 + 12ULL * nextEntry++;
+                if (memcmp(entry, ck, 4)) return invalid();
+                cksz = rd64(entry + 4);
+            }
+        } else if (!rf64 && data && (cksz == UINT32_MAX || (!cksz && !extent))) {
+            cksz = usz - body;
+        }
+        if (cksz > usz - body) return invalid();
+
+        if (w64 ? Wave64Id(ck, "fmt ") : !memcmp(ck, "fmt ", 4)) {
+            if (cksz < 16) { fprintf(stderr, "WAV: short fmt chunk\n"); return false; }
+            u8 payload[40];
+            size_t want = (size_t) std::min<uint64_t>(cksz, sizeof payload);
+            if (fread(payload, 1, want, f) != want) return invalid();
+            fmtTag     = rd16(payload);
+            w.channels = rd16(payload + 2);
+            w.rate     = rd32(payload + 4);
+            bits       = rd16(payload + 14);
+            if (fmtTag == 0xFFFE && want >= 26) fmtTag = rd16(payload + 24);
+            isFloat = (fmtTag == 3);
+            haveFmt = true;
+            w.bits  = bits;
+        } else if (data) {
+            if (!haveFmt) { fprintf(stderr, "WAV has no fmt chunk\n"); return false; }
+            if (fmtTag != 1 && fmtTag != 3) {
+                fprintf(stderr, "unsupported WAV encoding (format tag %d); only PCM and IEEE float\n", fmtTag);
+                return false;
+            }
+            if (w.channels < 1 || w.channels > 2) {
+                fprintf(stderr, "unsupported channel count %d (mono or stereo only)\n", w.channels);
+                return false;
+            }
+            if (w.rate < 1 || w.rate > 384000) {
+                fprintf(stderr, "unsupported sample rate %d\n", w.rate);
+                return false;
+            }
+            int bytesPerSample = bits / 8;
+            if (bytesPerSample < 1) { fprintf(stderr, "bad bit depth %d\n", bits); return false; }
+            if (cksz % (uint64_t) (bytesPerSample * w.channels)) return invalid();
+            uint64_t nSamples64 = cksz / bytesPerSample;
+            if (nSamples64 > (uint64_t) INT_MAX) {
+                fprintf(stderr, "too many input samples; split the file into shorter pieces\n"); return false;
+            }
+            size_t nSamples = (size_t) nSamples64;
+            size_t dataBytes = (size_t) cksz;
+
+            if (!isFloat && (bits == 8 || bits == 16)) {
+                w.useFloat = false;
+                w.samples.resize(nSamples);
+                if (bits == 16) {
+                    if (dataBytes > 0 && fread(w.samples.data(), 1, dataBytes, f) != dataBytes) return invalid();
+                } else {
+                    u8 buf[65536];
+                    size_t done = 0;
+                    while (done < nSamples) {
+                        size_t chunk = std::min<size_t>(sizeof buf, nSamples - done);
+                        if (fread(buf, 1, chunk, f) != chunk) return invalid();
+                        for (size_t i = 0; i < chunk; i++)
+                            w.samples[done + i] = (short) (((int) buf[i] - 128) << 8);
+                        done += chunk;
+                    }
+                }
+            } else {
+                w.useFloat = true;
+                w.samplesF.resize(nSamples);
+                if (!isFloat && bits == 24) {
+                    u8 buf[3 * 21845]; /* ~64 KB, exact multiple of 3 */
+                    size_t done = 0;
+                    while (done < nSamples) {
+                        size_t chunk = std::min<size_t>(21845, nSamples - done);
+                        if (fread(buf, 1, chunk * 3, f) != chunk * 3) return invalid();
+                        for (size_t i = 0; i < chunk; i++) {
+                            const u8 *s = buf + i * 3;
+                            int32_t v = (s[0] << 8) | (s[1] << 16) | ((int32_t)(int8_t) s[2] << 24);
+                            w.samplesF[done + i] = (float) v / 2147483648.0f;
+                        }
+                        done += chunk;
+                    }
+                } else if (!isFloat && bits == 32) {
+                    u8 buf[65536];
+                    size_t done = 0;
+                    while (done < nSamples) {
+                        size_t chunk = std::min<size_t>(sizeof buf / 4, nSamples - done);
+                        if (fread(buf, 1, chunk * 4, f) != chunk * 4) return invalid();
+                        for (size_t i = 0; i < chunk; i++)
+                            w.samplesF[done + i] = (float) ((int32_t) rd32(buf + i * 4)) / 2147483648.0f;
+                        done += chunk;
+                    }
+                } else if (isFloat && bits == 32) {
+                    if (dataBytes > 0 && fread(w.samplesF.data(), 1, dataBytes, f) != dataBytes) return invalid();
+                } else if (isFloat && bits == 64) {
+                    u8 buf[65536];
+                    size_t done = 0;
+                    while (done < nSamples) {
+                        size_t chunk = std::min<size_t>(sizeof buf / 8, nSamples - done);
+                        if (fread(buf, 1, chunk * 8, f) != chunk * 8) return invalid();
+                        for (size_t i = 0; i < chunk; i++) {
+                            double dv; memcpy(&dv, buf + i * 8, 8);
+                            w.samplesF[done + i] = (float) dv;
+                        }
+                        done += chunk;
+                    }
+                } else {
+                    fprintf(stderr, "unsupported WAV: %d-bit %s\n", bits, isFloat ? "float" : "PCM");
+                    return false;
+                }
+                if (isFloat && !FloatSamplesEncodable(w.samplesF)) return false;
+            }
+            return true;
+        }
+        const unsigned mask = w64 ? 7 : 1;
+        p = body + ((cksz + mask) & ~(uint64_t) mask);
+    }
+    fprintf(stderr, "no data chunk\n");
+    return false;
 }
 
 /* WAV reader accepting 8/16/24/32-bit integer PCM and 32/64-bit IEEE float,
@@ -313,8 +492,22 @@ static bool ReadWav(const char *path, WavData &w, FileIdentity &source) {
     std::vector<u8> buf;
     int64_t sz2 = isStdin ? -1 : FileSize64(f);
     if (!isStdin && sz2 >= 0) {
+        u8 hdr[40];
+        size_t hdrLen = (size_t) std::min<int64_t>(sz2, (int64_t) sizeof hdr);
+        if (hdrLen > 0 && fread(hdr, 1, hdrLen, f) != hdrLen) { fclose(f); return false; }
+        bool isAiff = hdrLen >= 12 && !memcmp(hdr, "FORM", 4) && !memcmp(hdr + 8, "AIFF", 4);
+        bool isFlac = hdrLen >= 4  && !memcmp(hdr, "fLaC", 4);
+        if (!isAiff && !isFlac) {
+            bool ok = ReadWavFromFile(f, (uint64_t) sz2, hdr, hdrLen, w);
+            fclose(f);
+            return ok;
+        }
         buf.resize((size_t) sz2);
-        if (sz2 > 0 && fread(buf.data(), 1, (size_t) sz2, f) != (size_t) sz2) { fclose(f); return false; }
+        if (hdrLen > 0) memcpy(buf.data(), hdr, hdrLen);
+        if ((size_t) sz2 > hdrLen &&
+            fread(buf.data() + hdrLen, 1, (size_t) sz2 - hdrLen, f) != (size_t) sz2 - hdrLen) {
+            fclose(f); return false;
+        }
         fclose(f);
     } else {
         /* Non-seekable (stdin/pipe): read to EOF. */
@@ -482,10 +675,16 @@ static uint16_t rd16be(const u8 *p) { return (p[0] << 8) | p[1]; }
 
 /* Decode an 80-bit IEEE-754 extended float (AIFF sample rate field) to int. */
 static long aiffRate(const u8 *p) {
-    int expo = (((p[0] & 0x7F) << 8) | p[1]) - 16383 - 63;
+    if (p[0] & 0x80) return 0; /* negative rate */
+    int rawExp = ((p[0] & 0x7F) << 8) | p[1];
+    if (rawExp == 0 || rawExp == 0x7FFF) return 0; /* zero, subnormal, Inf/NaN */
+    int expo = rawExp - 16383 - 63;
+    if (expo > 0 || expo < -128) return 0; /* wildly out of audio range */
     uint64_t mant = 0;
     for (int i = 0; i < 8; i++) mant = (mant << 8) | p[2 + i];
-    return (long) (ldexp((double) mant, expo) + 0.5);
+    double v = ldexp((double) mant, expo);
+    if (!std::isfinite(v) || v < 1.0 || v > 1e9) return 0;
+    return (long) (v + 0.5);
 }
 
 /* AIFF reader (16/24-bit big-endian PCM, mono/stereo). Converts to the same
@@ -494,6 +693,10 @@ static bool ReadAiff(const std::vector<u8> &buf, WavData &w) {
     uint64_t sz = buf.size();
     if (sz < 12 || memcmp(buf.data(), "FORM", 4) != 0 || memcmp(buf.data() + 8, "AIFF", 4) != 0)
         return false;
+    auto invalid = []() { fprintf(stderr, "truncated or invalid AIFF container\n"); return false; };
+    uint64_t formSize = rd32be(buf.data() + 4);
+    if (formSize < 4 || formSize > sz - 8) return invalid();
+    sz = 8 + formSize;
 
     int bits = 0; bool haveComm = false;
     uint64_t p = 12;
@@ -501,14 +704,14 @@ static bool ReadAiff(const std::vector<u8> &buf, WavData &w) {
         const u8 *ck = buf.data() + p;
         uint64_t cksz = rd32be(ck + 4);
         uint64_t body = p + 8;                       /* offset of chunk body */
-        uint64_t avail = sz - body;                  /* bytes actually present */
-        if (cksz > avail) cksz = avail;              /* clamp lying chunk size */
+        if (cksz > sz - body) return invalid();
 
         if (memcmp(ck, "COMM", 4) == 0) {
             if (cksz < 18) { fprintf(stderr, "AIFF: short COMM chunk\n"); return false; }
             w.channels = rd16be(ck + 8);
             bits       = rd16be(ck + 8 + 6);
             w.rate     = (int) aiffRate(ck + 8 + 8);
+            w.bits     = bits;
             if (w.rate < 1 || w.rate > 384000) { fprintf(stderr, "AIFF: bad sample rate %d\n", w.rate); return false; }
             haveComm = true;
         } else if (memcmp(ck, "SSND", 4) == 0) {
@@ -521,7 +724,12 @@ static bool ReadAiff(const std::vector<u8> &buf, WavData &w) {
             uint64_t dataBytes = cksz - 8 - soff;    /* now guaranteed non-negative */
             int bps = bits / 8;
             if (bps < 1) { fprintf(stderr, "AIFF: bad bit depth %d\n", bits); return false; }
-            size_t n = (size_t) (dataBytes / bps);
+            if (dataBytes % (uint64_t) (bps * w.channels)) return invalid();
+            uint64_t n64 = dataBytes / bps;
+            if (n64 > (uint64_t) INT_MAX) {
+                fprintf(stderr, "too many input samples; split the file into shorter pieces\n"); return false;
+            }
+            size_t n = (size_t) n64;
             if (bits == 16) {
                 w.useFloat = false; w.samples.resize(n);
                 for (size_t i = 0; i < n; i++) w.samples[i] = (short) rd16be(d + i * 2);
@@ -537,7 +745,7 @@ static bool ReadAiff(const std::vector<u8> &buf, WavData &w) {
             }
             return true;
         }
-        /* Advance by the (clamped) chunk plus AIFF's pad byte, guarding overflow. */
+        /* Advance by the chunk plus AIFF's pad byte, guarding overflow. */
         uint64_t adv = 8 + cksz + (cksz & 1);
         if (adv < 8) break;                          /* paranoia */
         p += adv;
@@ -582,10 +790,16 @@ class SuperEncoder {
      * the workers fed meanwhile. (A re-encode on the dispatching thread held up
      * all dispatch: a third of the wall time on a loud album at 320 kbps.) */
     struct BlockResult {
-        std::vector<unsigned char> samples, packets;
+        const unsigned char       *samplePtr = nullptr;
+        size_t                     sampleBytesLen = 0;
+        std::vector<unsigned char> packets;
         std::vector<int>           sizes;
         bool first = false, final = false, noInfoSlot = false;
     };
+    struct WorkerSlice { const unsigned char *ptr = nullptr; size_t bytes = 0; };
+    std::vector<WorkerSlice>                  workerSlices;
+    std::vector<unsigned char>                repackPackets;
+    std::vector<int>                          repackSizes;
     std::unique_ptr<SuperWorker>              repairWorker;
     bool                                      repairPrimed = false;   // repack thread only
     std::deque<std::unique_ptr<BlockResult>>  queue;   // collected, not yet repacked
@@ -600,11 +814,8 @@ class SuperEncoder {
     int   frameSize    = 0;
     int   blockSize    = 128;
     int   overlap      = 4;
-    int   nextWorker   = 0;
-    int64_t totalSamples = 0;
 
     int   sampleBytes = 2;                    // 2 (short) or 4 (float) per sample
-    std::vector<unsigned char> samplesBuffer; // raw interleaved samples
 
     void ProcessPackets(const std::vector<unsigned char> &data, const std::vector<int> &chunkSizes,
                         bool first, int skipFrames, int &processed, bool &complete);
@@ -612,16 +823,12 @@ class SuperEncoder {
     void CollectResults(SuperWorker *worker, int workerIndex, bool first);
     void RepackLoop();
     void CloseQueue();
-    void EncodeFrames(bool flush);
 
 public:
     SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThreads);
     ~SuperEncoder();
 
-    /* data is raw interleaved samples (short or float per cfg.useFloat);
-     * numSamples is the element count. */
-    void WriteData(const void *data, int numSamples);
-    void Finish();
+    void Encode(const WavData &wav);
 };
 
 SuperEncoder::SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThreads) {
@@ -633,6 +840,7 @@ SuperEncoder::SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThre
     frameSize = workers.front()->GetFrameSize();
     overlap = numThreads == 1 ? 0 : 4 * 1152 / frameSize;
     workerResultsSeen.resize(workers.size(), false);
+    workerSlices.resize(workers.size());
     for (auto &w : workers) w->Start();
     if (numThreads > 1) {
         repairWorker = std::make_unique<SuperWorker>(config, true);
@@ -643,12 +851,10 @@ SuperEncoder::SuperEncoder(const EncoderConfig &cfg, MemDriver *drv, int numThre
         SetThreadPriority((HANDLE) repairWorker->NativeHandle(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     }
-    /* Room for the blocks finished while seams are repaired. A burst of repairs
-     * on loud material left the repack thread ~9 blocks per worker behind (a
-     * 44-minute album at 320 kbps, 16 threads). A queued block keeps its input
-     * for a possible re-encode, so the total is also capped at about 256 MB. */
-    size_t blockBytes = (size_t) blockSize * frameSize * config.channels * sampleBytes;
-    maxQueued = std::max(workers.size(), std::min(12 * workers.size(), ((size_t) 256 << 20) / blockBytes));
+    /* Room for the blocks finished while seams are repaired. Queued blocks
+     * borrow pointers into `wav` instead of copying PCM, so each entry only
+     * holds its compressed MP3 packets. */
+    maxQueued = std::max(workers.size(), 12 * workers.size());
 
     repacker = new SuperRepacker(driver);
     repacker->EnableRateControl(8000, 320000);
@@ -699,6 +905,8 @@ void SuperEncoder::CollectResults(SuperWorker *worker, int workerIndex, bool fir
 
     result->first = first;
     result->final = worker->IsFinalResult();
+    result->samplePtr = workerSlices[workerIndex].ptr;
+    result->sampleBytesLen = workerSlices[workerIndex].bytes;
 
     /* Every worker normally starts with a dummy Info frame, which is included
      * in the overlap skipped at its first seam. At small MPEG-2/2.5 CBR frame
@@ -712,7 +920,7 @@ void SuperEncoder::CollectResults(SuperWorker *worker, int workerIndex, bool fir
         result->noInfoSlot = tag.empty();
     }
     workerResultsSeen[workerIndex] = true;
-    worker->TakeResults(result->samples, result->packets, result->sizes);
+    worker->TakeResults(result->packets, result->sizes);
 
     auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(queueMutex);
@@ -751,72 +959,32 @@ void SuperEncoder::RepackLoop() {
     }
 }
 
-void SuperEncoder::WriteData(const void *data, int numSamples) {
-    size_t prevBytes = samplesBuffer.size();
-    samplesBuffer.resize(prevBytes + (size_t) numSamples * sampleBytes);
-    memcpy(samplesBuffer.data() + prevBytes, data, (size_t) numSamples * sampleBytes);
-    totalSamples += numSamples / config.channels;
-    EncodeFrames(false);
-}
-
-void SuperEncoder::EncodeFrames(bool flush) {
-    int framesToProcess = blockSize;
-    int framesProcessed = 0;
-    int samplesPerFrame = frameSize * config.channels;
-    int bufSamples      = (int) (samplesBuffer.size() / sampleBytes);
-
-    if (flush) framesToProcess = (int) std::floor((double) bufSamples / samplesPerFrame);
-
-    /* Degenerate input: fewer than one full frame buffered -- or, on flush,
-     * fewer than `overlap` full frames in total. The parallel block loop's
-     * accounting (`framesProcessed += framesToProcess - overlap`) goes
-     * negative in both cases and the memmove below underflows (heap
-     * corruption; a 1..overlap-1 frame input crashed MT encodes). Hand the
-     * leftover (possibly 0) straight to one worker with the flush flag so the
-     * encoder emits its final frames cleanly. */
-    if (framesToProcess <= 0 || (flush && framesToProcess < overlap)) {
-        if (flush) {
-            int workerIndex = nextWorker % workers.size();
-            SuperWorker *w0 = workers[workerIndex].get();
-            w0->WaitUntilReady();
-            w0->Lock();
-            if (w0->GetPacketSizes().size() != 0)
-                CollectResults(w0, workerIndex, nextWorker == (int) workers.size());
-            w0->Encode(samplesBuffer.data(), 0, bufSamples, true);
-            w0->Release();
-            nextWorker++;
-            samplesBuffer.clear();
-            /* fall through to the drain loop below */
-        } else {
-            return;   /* not flushing yet: keep buffering until we have a frame */
-        }
-    } else
-    while (bufSamples - framesProcessed * samplesPerFrame >= samplesPerFrame * framesToProcess) {
+void SuperEncoder::Encode(const WavData &wav) {
+    // Each worker copies its own block before returning. The input stays
+    // alive through the drain, so the dispatcher needs no second PCM buffer.
+    const auto *data = static_cast<const unsigned char *>(wav.data());
+    const int count = (int) wav.count();
+    const int samplesPerFrame = frameSize * config.channels;
+    const int blockSamples = blockSize * samplesPerFrame;
+    int nextWorker = 0;
+    for (int offset = 0; ; offset += (blockSize - overlap) * samplesPerFrame) {
+        // An exact block still needs a final flush with just the overlap
+        // (zero samples in single-threaded mode).
+        const int left = count - offset;
+        const bool last = left < blockSamples;
         int workerIndex = nextWorker % workers.size();
-        SuperWorker *workerToUse = workers[workerIndex].get();
-
-        workerToUse->WaitUntilReady();
-
-        workerToUse->Lock();
-        if (workerToUse->GetPacketSizes().size() != 0)
-            CollectResults(workerToUse, workerIndex, nextWorker == (int) workers.size());
-
-        workerToUse->Encode(samplesBuffer.data(), framesProcessed * samplesPerFrame,
-                            flush ? bufSamples : samplesPerFrame * framesToProcess, flush);
-        workerToUse->Release();
-
-        framesProcessed += framesToProcess - overlap;
+        SuperWorker *worker = workers[workerIndex].get();
+        worker->WaitUntilReady();
+        worker->Lock();
+        if (!worker->GetPacketSizes().empty())
+            CollectResults(worker, workerIndex, nextWorker == (int) workers.size());
+        const int len = last ? left : blockSamples;
+        workerSlices[workerIndex] = { data + (size_t) offset * sampleBytes, (size_t) len * sampleBytes };
+        worker->EncodeRef(data, offset, len, last);
+        worker->Release();
         nextWorker++;
-
-        if (flush) break;
+        if (last) break;
     }
-
-    size_t processedBytes = (size_t) framesProcessed * samplesPerFrame * sampleBytes;
-    memmove(samplesBuffer.data(), samplesBuffer.data() + processedBytes,
-            samplesBuffer.size() - processedBytes);
-    samplesBuffer.resize(samplesBuffer.size() - processedBytes);
-
-    if (!flush) return;
 
     /* Drain remaining workers. */
     for (int i = 0; i < (int) workers.size(); i++) {
@@ -837,6 +1005,17 @@ void SuperEncoder::EncodeFrames(bool flush) {
     g_seamStats.dispatchWait += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (repackError) std::rethrow_exception(repackError);
     repacker->Flush();
+
+    /* Write Xing/Info header. */
+    std::vector<unsigned char> tag;
+    workers.front()->GetInfoTag(tag);
+    if (workers.size() > 1) repacker->UpdateInfoTag(tag, count / config.channels);
+
+    driver->Seek(0);
+    driver->WriteData(tag.data(), (int) tag.size());
+
+    for (auto &w : workers) w->Quit();
+    for (auto &w : workers) w->Wait();
 }
 
 /* Repack thread: splice one block onto the stream. */
@@ -873,7 +1052,7 @@ void SuperEncoder::ProcessResults(BlockResult &result) {
                     repairPrimed = true;
                 }
                 repairWorker->WaitUntilReady();
-                repairWorker->LoadBlock(result.samples);
+                repairWorker->LoadBlock(result.samplePtr, result.sampleBytesLen);
             }
             retry = true;
             repairWorker->Lock();
@@ -907,42 +1086,25 @@ void SuperEncoder::ProcessPackets(const std::vector<unsigned char> &data, const 
                                   bool first, int skipFrames, int &processed, bool &complete) {
     if (workers.size() == 1) { driver->WriteData(data.data(), (int) data.size()); return; }
 
-    std::vector<unsigned char> packets;
-    std::vector<int>           packetSizes;
-    repacker->UnpackFrames(data, packets, packetSizes);
+    repacker->UnpackFrames(data, repackPackets, repackSizes);
 
     int offset = 0;
-    if (!first) for (int i = 0; i < skipFrames; i++) offset += packetSizes[i];
+    if (!first) for (int i = 0; i < skipFrames; i++) offset += repackSizes[i];
 
     processed = 0;
     complete  = false;
 
-    for (int i = 0; i < (int) packetSizes.size(); i++) {
+    for (int i = 0; i < (int) repackSizes.size(); i++) {
         if (i < skipFrames && !first) continue;
-        if (packetSizes[i] == 0)   continue;
+        if (repackSizes[i] == 0)   continue;
 
-        if (!repacker->WriteFrame(packets.data() + offset, packetSizes[i])) return;
+        if (!repacker->WriteFrame(repackPackets.data() + offset, repackSizes[i])) return;
 
         processed++;
-        offset += packetSizes[i];
+        offset += repackSizes[i];
     }
 
     complete = true;
-}
-
-void SuperEncoder::Finish() {
-    EncodeFrames(true);
-
-    /* Write Xing/Info header. */
-    std::vector<unsigned char> tag;
-    workers.front()->GetInfoTag(tag);
-    if (workers.size() > 1) repacker->UpdateInfoTag(tag, totalSamples);
-
-    driver->Seek(0);
-    driver->WriteData(tag.data(), (int) tag.size());
-
-    for (auto &w : workers) w->Quit();
-    for (auto &w : workers) w->Wait();
 }
 
 static bool EncodeAudio(const EncoderConfig &cfg, MemDriver &output, const WavData &wav,
@@ -963,8 +1125,7 @@ static bool EncodeAudio(const EncoderConfig &cfg, MemDriver &output, const WavDa
         }
     }
     try {
-        encoder->WriteData(wav.data(), (int) wav.count());
-        encoder->Finish();
+        encoder->Encode(wav);
     } catch (const LameEncodeError &e) {
         fprintf(stderr, "error: %s (error %d)\n", LameEncodeErrorText(e.code), e.code);
         return false;
@@ -1016,7 +1177,7 @@ static int ProbeLameOutRate(EncoderConfig &cfg, int inRate) {
 }
 
 /* --------------------------------- main -------------------------------- */
-#define SUPERLAME_VERSION   "1.2.0"
+#define SUPERLAME_VERSION   "1.2.1"
 #define SUPERLAME_LAME_VER  "4.1"
 /* Asked of the linked libmpg123, so it always names the decoder that is built in. */
 #define SUPERLAME_MPG123    mpg123_distversion(nullptr, nullptr, nullptr)
@@ -1158,6 +1319,8 @@ static void about() {
     printf("SuperLAME is a custom MP3 encoder that combines:\n");
     printf("\n");
     printf("  * LAME %s -- the encoder core, the de-facto best MP3 encoder.\n", SUPERLAME_LAME_VER);
+    printf("  * FLAME -- Marco Arment's modified LAME for Forecast. SuperLAME's CBR\n");
+    printf("    bit-budget preservation is adapted from it.\n");
     printf("  * libmpg123 %s -- built in as the MPEG decoder (the --decode path).\n", SUPERLAME_MPG123);
     printf("  * SuperFast multithreading -- Robert Kausch's (fre:ac) technique of\n");
     printf("    running many encoder instances in parallel and repacking the MP3\n");
@@ -1202,16 +1365,21 @@ static void license() {
     banner();
     printf("\n");
     printf("LICENSE:\n");
-    printf("  This build combines LAME (LGPL), mpg123 (LGPL) and code derived from\n");
-    printf("  fre:ac/BoCA SuperFast (GPL v2+). The combined work is therefore\n");
+    printf("  This build combines LAME (LGPL), a CBR change adapted from FLAME\n");
+    printf("  (LGPL v2+), mpg123 (LGPL), r8brain-free-src (MIT), dr_flac (public\n");
+    printf("  domain / MIT-0) and code derived from fre:ac/BoCA SuperFast\n");
+    printf("  (GPL v2+). The combined work is therefore\n");
     printf("  distributed under the GNU General Public License, version 2 or later.\n");
     printf("\n");
     printf("  There is NO WARRANTY, to the extent permitted by law.\n");
     printf("\n");
     printf("  Components:\n");
     printf("    LAME      https://lame.sourceforge.io/\n");
+    printf("    FLAME     https://github.com/marcoarment/flame\n");
     printf("    mpg123    https://www.mpg123.de/\n");
     printf("    SuperFast https://www.freac.org/  (github.com/enzo1982/BoCA)\n");
+    printf("    r8brain   https://github.com/avaneev/r8brain-free-src\n");
+    printf("    dr_flac   https://github.com/mackron/dr_libs\n");
 }
 
 static void version() {
@@ -1317,6 +1485,11 @@ int main(int argc, char **argv) {
             size_t fl = strlen(flag);
             return a.compare(0, fl, flag) == 0;
         };
+        auto needval = [&](const char *flag) -> const char * {
+            if (i + 1 < argc) return argv[++i];
+            fprintf(stderr, "missing argument for %s\n", flag);
+            return nullptr;
+        };
 
         const char *val;
         if      (a == "-v" || a == "--verbose"){ verbose = true; }
@@ -1329,10 +1502,11 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "--bench=N: N must be 1..1000\n"); return 1;
             }
         }
-        else if (a == "--resample" && i + 1 < argc) {
+        else if (a == "--resample") {
             /* Accept kHz (e.g. 44.1) or Hz (e.g. 44100), like LAME. */
+            const char *rate = needval("--resample");
+            if (!rate) return 1;
             double v;
-            const char *rate = argv[++i];
             resampleTo = 0;
             if (ParseNumber(rate, 8.0, 48000.0, v)) {
                 int hz = (int) std::round(v < 1000 ? v * 1000 : v);
@@ -1344,20 +1518,22 @@ int main(int argc, char **argv) {
             }
         }
         /* ID3 tag fields (LAME-compatible flags). */
-        else if (a == "--tt" && i + 1 < argc)  { tag.title   = argv[++i]; tag.any = true; }
-        else if (a == "--ta" && i + 1 < argc)  { tag.artist  = argv[++i]; tag.any = true; }
-        else if (a == "--tl" && i + 1 < argc)  { tag.album   = argv[++i]; tag.any = true; }
-        else if (a == "--ty" && i + 1 < argc)  { tag.year    = argv[++i]; tag.any = true; }
-        else if (a == "--tc" && i + 1 < argc)  { tag.comment = argv[++i]; tag.any = true; }
-        else if (a == "--tn" && i + 1 < argc)  { tag.track   = argv[++i]; tag.any = true; }
-        else if (a == "--tg" && i + 1 < argc)  { tag.genre   = argv[++i]; tag.any = true; }
-        else if (a == "--ti" && i + 1 < argc)  { coverPath = argv[++i]; }   /* album art */
+        else if (a == "--tt") { val = needval("--tt"); if (!val) return 1; tag.title   = val; tag.any = true; }
+        else if (a == "--ta") { val = needval("--ta"); if (!val) return 1; tag.artist  = val; tag.any = true; }
+        else if (a == "--tl") { val = needval("--tl"); if (!val) return 1; tag.album   = val; tag.any = true; }
+        else if (a == "--ty") { val = needval("--ty"); if (!val) return 1; tag.year    = val; tag.any = true; }
+        else if (a == "--tc") { val = needval("--tc"); if (!val) return 1; tag.comment = val; tag.any = true; }
+        else if (a == "--tn") { val = needval("--tn"); if (!val) return 1; tag.track   = val; tag.any = true; }
+        else if (a == "--tg") { val = needval("--tg"); if (!val) return 1; tag.genre   = val; tag.any = true; }
+        else if (a == "--ti") { val = needval("--ti"); if (!val) return 1; coverPath   = val; }   /* album art */
         else if (a == "--id3v1-only")          { tag.v1 = true; tag.v2 = false; }
         else if (a == "--id3v2-only")          { tag.v1 = false; tag.v2 = true; }
         else if (a == "--add-id3v2")           { tag.v2 = true;  }
         /* LAME-compatible presets (map to our VBR/CBR/ABR config). */
-        else if (a == "--preset" && i + 1 < argc) {
-            std::string ps = argv[++i];
+        else if (a == "--preset") {
+            val = needval("--preset");
+            if (!val) return 1;
+            std::string ps = val;
             if      (ps == "medium")   { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 4; }
             else if (ps == "standard") { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 2; }
             else if (ps == "extreme")  { cfg.vbrMode = vbr_mtrh; cfg.vbrQuality = 0;  }
@@ -1490,8 +1666,14 @@ int main(int argc, char **argv) {
         auto td1 = std::chrono::steady_clock::now();
 
         FILE *wf = OpenOutput(outPath, audioFile, coverFile);
-        if (!wf || !WriteWav(wf, pcm, rate, channels)) { if (wf) fclose(wf); fprintf(stderr, "write failed: %s\n", outPath); return 1; }
-        if (fclose(wf) != 0) { fprintf(stderr, "write failed: %s\n", outPath); return 1; }
+        bool toStdout = (outPath[0] == '-' && outPath[1] == '\0');
+        bool wrote = false;
+        if (wf) {
+            wrote = WriteWav(wf, pcm, rate, channels);
+            if (toStdout) wrote = wrote && fflush(wf) == 0;
+            else          wrote = (fclose(wf) == 0) && wrote;
+        }
+        if (!wrote) { fprintf(stderr, "write failed: %s\n", outPath); return 1; }
 
         if (!quiet) {
             double secs  = std::chrono::duration<double>(td1 - td0).count();
@@ -1517,15 +1699,16 @@ int main(int argc, char **argv) {
         FILE *sf = open_utf8(inPath, "rb");
 #endif
         if (sf) {
-            int64_t fsz = FileSize64(sf); fclose(sf);
+            int64_t fsz = FileSize64(sf);
+            u8 magic[12] = {0};
+            size_t mlen = (fsz > 0) ? fread(magic, 1, sizeof magic, sf) : 0;
+            fclose(sf);
             if (fsz > 0) {
-                /* Peek the bit depth cheaply from a re-open (ReadWav parses it
-                 * fully later; here we just guess >16 from file size heuristics
-                 * -- safe to assume the heaviest path if unsure). Assume resample
-                 * possible unless the target is obviously same-rate; we don't
-                 * know the rate yet, so estimate the heavier "may resample" case. */
+                bool isAiff = mlen >= 12 && !memcmp(magic, "FORM", 4) && !memcmp(magic + 8, "AIFF", 4);
+                bool isFlac = mlen >= 4  && !memcmp(magic, "fLaC", 4);
+                bool streamedWav = !isAiff && !isFlac;
                 uint64_t avail = AvailablePhysicalRAM();
-                uint64_t est   = EstimatePeakRAM((uint64_t) fsz, 24, true);
+                uint64_t est   = EstimatePeakRAM((uint64_t) fsz, 24, true, streamedWav);
                 if (avail > 0 && est > avail) {
                     fprintf(stderr,
                         "error: input is %.1f GB; estimated peak memory ~%.1f GB exceeds "
@@ -1683,18 +1866,19 @@ int main(int argc, char **argv) {
     if (dstRate != wav.rate) {
       auto tRes0 = std::chrono::steady_clock::now();
       try {
-        /* Resampler works in float; promote a 16/8-bit short buffer to float. */
-        if (!wav.useFloat) {
-            wav.samplesF.resize(wav.samples.size());
-            for (size_t i = 0; i < wav.samples.size(); i++)
-                wav.samplesF[i] = wav.samples[i] / 32768.0f;
-            wav.samples.clear();
-            wav.useFloat = true;
+        if (wav.count() / wav.channels * (uint64_t) dstRate / wav.rate > (uint64_t) INT_MAX / wav.channels) {
+            fprintf(stderr, "too many resampled samples; split the file into shorter pieces\n");
+            return 1;
         }
         if (!quiet)
             fprintf(stderr, "resampling %d Hz -> %d Hz (r8brain)...\n", wav.rate, dstRate);
-        wav.samplesF = ResampleFloat(wav.samplesF, wav.channels, wav.rate, dstRate);
+        wav.samplesF = Resample(wav, dstRate, numThreads);
+        std::vector<short>().swap(wav.samples);
+        wav.useFloat = true;
         wav.rate = dstRate;
+      } catch (const std::system_error &e) {
+        fprintf(stderr, "error: resampling worker failed: %s\n", e.what());
+        return 1;
       } catch (const std::bad_alloc &) {
         fprintf(stderr, "error: out of memory during resampling (file too large for available RAM).\n");
         return 1;
@@ -1763,9 +1947,16 @@ int main(int argc, char **argv) {
     std::vector<BenchRun> benchRun;
     int totalRuns = benchRuns > 0 ? benchRuns : 1;
 
+    const double estAudioSecs = (double) (wav.count() / cfg.channels) / cfg.rate;
+    const int estKbps = (cfg.vbrMode == vbr_off) ? displayCbr
+                      : (cfg.vbrMode == vbr_abr) ? cfg.abrBitrate : 256;
+    const size_t estOutBytes = std::min<size_t>(
+        (size_t) (estAudioSecs * estKbps * 135.0) + 65536, (size_t) 512 << 20);
+
     MemDriver driver;
     for (int run = 0; run < totalRuns; run++) {
         MemDriver d;
+        d.Reserve(estOutBytes);
         auto   t0 = std::chrono::steady_clock::now();
         double c0 = ProcessCpuSeconds();
         bool   stFallback = false;

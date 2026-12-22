@@ -71,4 +71,8 @@ const LameEngine &SelectLameEngine();
  * frontend show WHY an engine was chosen. */
 const char *CpuDescription();
 
+/* True when the CPU + OS support AVX2 and FMA (used to dispatch the r8brain
+ * resampler to its AVX2/FMA build). */
+bool CpuSupportsAvx2Fma();
+
 #endif

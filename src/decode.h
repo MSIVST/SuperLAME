@@ -56,6 +56,11 @@ inline bool DecodeMp3(const std::vector<unsigned char> &mp3,
                     mpg123_param(mh, MPG123_FORCE_RATE, rate, 0) != MPG123_OK) {
                     mpg123_delete(mh); return false;
                 }
+                int64_t flen = mpg123_framelength64(mh);
+                size_t est = (flen > 0)
+                    ? (size_t) std::min<int64_t>(flen * 1152 * channels, 256LL * 1024 * 1024)
+                    : std::min<size_t>(mp3.size() * 4, 64u * 1024 * 1024);
+                if (est > 0) pcm.reserve(est);
             }
             haveFormat = true;
         }

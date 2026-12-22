@@ -6,12 +6,12 @@ It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.34.1.
 
 ## Install and encode
 
-1. Download `SuperLAME-1.2.0-win64.zip` from the [1.2.0 release](https://github.com/MSIVST/SuperLAME/releases/tag/v1.2.0).
+1. Download `SuperLAME-1.2.1-win64.zip` from the [1.2.1 release](https://github.com/MSIVST/SuperLAME/releases/tag/v1.2.1).
 2. Extract the ZIP. Open a terminal in the directory containing the executable.
 3. Encode a file at VBR quality 3.3. Supply a different filename for the output.
 
 ```powershell
-.\SuperLAME-1.2.0.exe -V 3.3 -q 4 input.wav output.mp3
+.\SuperLAME-1.2.1.exe -V 3.3 -q 4 input.wav output.mp3
 ```
 
 ## What's in the box
@@ -60,7 +60,7 @@ It also decodes MP3 to 16-bit PCM WAV with libmpg123 1.34.1.
 ## Usage
 
 ```
-SuperLAME-1.2.0 [options] <infile> [outfile.mp3]
+SuperLAME-1.2.1 [options] <infile> [outfile.mp3]
 
   -b n            standard MP3 CBR bitrate (kbps)
   --abr n         ABR bitrate, 8..320 kbps
@@ -78,12 +78,12 @@ SuperLAME-1.2.0 [options] <infile> [outfile.mp3]
   --version --about --features --longhelp --license
 ```
 
-Run `SuperLAME-1.2.0 --longhelp` for the full listing.
+Run `SuperLAME-1.2.1 --longhelp` for the full listing.
 
 ### foobar2000 custom encoder
 
 1. In Converter Setup, open **Output format** and add a **Custom** encoder.
-2. Set **Encoder** to `SuperLAME-1.2.0.exe` and **Extension** to `mp3`.
+2. Set **Encoder** to `SuperLAME-1.2.1.exe` and **Extension** to `mp3`.
 3. Set **Parameters** to `-V 3.3 -q 4 - %d`. The dash reads WAV from standard
    input. foobar2000 replaces `%d` with the output filename.
 4. To pass a temporary WAV by filename, use `-V 3.3 -q 4 %s %d`.

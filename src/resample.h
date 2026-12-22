@@ -15,12 +15,9 @@
 #ifndef SUPERLAME_RESAMPLE_H
 #define SUPERLAME_RESAMPLE_H
 
-#include "../r8brain/CDSPResampler.h"
-#include <vector>
+#include "audiodata.h"
+#include "lame_dispatch.h"
 #include <cstdint>
-#include <thread>
-#include <algorithm>
-#include <numeric>
 
 inline bool IsLegalMp3Rate(int r) {
     switch (r) {
@@ -51,103 +48,121 @@ inline int NearestMp3Rate(int freq) {
     return best;
 }
 
-/* Resample one channel of doubles src->dst. `nThreads` splits the channel into
- * overlapping time-segments resampled in parallel and stitched. Each segment
- * gets `guard` input samples of warm-up context on each side so the filter
- * history is correct at the seams; the extra output is trimmed off. */
-inline std::vector<double> ResampleChannel(const std::vector<double> &in,
-                                           int srcRate, int dstRate, int nThreads) {
-    long long inN  = (long long) in.size();
-    long long outN = inN * dstRate / srcRate;
-    if (inN == 0) return {};
+/* Dispatched implementations compiled into separate TUs at -O3 (SSE2 vs AVX2/FMA). */
+FloatVec Resample_SSE2(const WavData &wav, int dstRate, int nThreads);
+FloatVec Resample_AVX2(const WavData &wav, int dstRate, int nThreads);
 
-    /* One-shot for small inputs or single thread -- simplest correct path. */
-    if (nThreads <= 1 || inN < 1 << 18) {
-        r8b::CDSPResampler24 rs((double) srcRate, (double) dstRate, (int) std::min(inN, (long long) (1 << 20)));
-        std::vector<double> out((size_t) outN);
-        rs.oneshot(in.data(), (int) inN, out.data(), (int) outN);
-        return out;
-    }
+inline FloatVec Resample(const WavData &wav, int dstRate, int nThreads = 0) {
+    return CpuSupportsAvx2Fma() ? Resample_AVX2(wav, dstRate, nThreads)
+                                : Resample_SSE2(wav, dstRate, nThreads);
+}
 
-    /* Chunked: split the OUTPUT range across threads; each thread resamples the
-     * corresponding input span plus guard on both sides, then keeps only its
-     * portion. guard >> filter length (a few thousand taps at most). */
+#ifdef SUPERLAME_RESAMPLE_FN
+/* Pre-include all standard and platform headers before wrapping r8brain in an
+ * anonymous namespace so the SSE2 and AVX2 TUs never collide via COMDAT/ODR. */
+#include <future>
+#include <vector>
+#include <thread>
+#include <algorithm>
+#include <numeric>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <emmintrin.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <intrin.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+namespace {
+#include "../r8brain/CDSPResampler.h"
+}
+
+/* Split the output grid into cache-line-aligned slices (one slice per worker
+ * thread, covering all channels) to avoid false sharing between interleaved
+ * channels. Each worker reuses one r8brain filter across channels and feeds
+ * bounded blocks straight into the destination. */
+FloatVec SUPERLAME_RESAMPLE_FN(const WavData &wav, int dstRate, int nThreads) {
+    const int channels = wav.channels, srcRate = wav.rate;
+    const long long inN = (long long) wav.count() / channels;
+    const long long outN = inN * dstRate / srcRate;
+    FloatVec out((size_t) outN * channels);
+    const int hw = nThreads > 0 ? nThreads : (int) std::max(1u, std::thread::hardware_concurrency());
+    const int chunks = inN < (1 << 18) ? 1 : std::max(1, hw);
     const long long guard = 8192;
-    /* Each segment's output grid aligns with the global grid only when its
-     * input start i0 satisfies (i0 * dstRate) % srcRate == 0; otherwise the
-     * whole chunk lands sub-sample time-shifted (up to -13 dBFS error at
-     * non-integer ratios like 44100<->48000, with a discontinuity at every
-     * seam). Snap i0 down to a multiple of srcRate/gcd so padOutStart below
-     * is exact. Integer-family ratios (2:1/4:1/8:1) were already aligned. */
+    // Snap to the input grid to avoid fractional delays at non-integer ratios.
     const long long step = srcRate / std::gcd(srcRate, dstRate);
-    int chunks = nThreads;
-    std::vector<double> out((size_t) outN);
-    std::vector<std::thread> pool;
+    // Bound the output scratch too, even for unusual upsampling ratios.
+    const int block = (int) std::clamp(8192LL * srcRate / dstRate, 1LL, 8192LL);
+    const bool useFloat = wav.useFloat;
+    const float *srcF = useFloat ? wav.samplesF.data() : nullptr;
+    const short *srcS = useFloat ? nullptr : wav.samples.data();
+    float *dstBase = out.data();
 
+    std::vector<std::future<void>> pool;
+    pool.reserve(chunks);
     for (int k = 0; k < chunks; k++) {
-        long long o0 = outN *  k      / chunks;   /* this chunk's output range */
-        long long o1 = outN * (k + 1) / chunks;
+        // Align interior slice boundaries to 16 frames (>= 64 bytes) so
+        // adjacent workers never share a cache line in `out`.
+        const long long o0 = (k == 0) ? 0 : ((outN * k / chunks) & ~15LL);
+        const long long o1 = (k + 1 == chunks) ? outN : ((outN * (k + 1) / chunks) & ~15LL);
         if (o1 <= o0) continue;
-        pool.emplace_back([&, o0, o1]() {
-            /* Input span mapping to [o0,o1), padded by guard on each side. */
-            long long i0 = o0 * srcRate / dstRate - guard;
-            long long i1 = o1 * srcRate / dstRate + guard;
-            if (i0 < 0)   i0 = 0;
-            i0 -= i0 % step;                 /* exact-alignment grid (see above) */
-            if (i1 > inN) i1 = inN;
-            long long segIn = i1 - i0;
-
-            r8b::CDSPResampler24 rs((double) srcRate, (double) dstRate, (int) segIn);
-            /* Resample the whole padded input span. */
-            long long segOut = segIn * dstRate / srcRate;
-            std::vector<double> tmp((size_t) segOut);
-            rs.oneshot(in.data() + i0, (int) segIn, tmp.data(), (int) segOut);
-
-            /* Where does the padded segment's output start, in global out coords? */
-            long long padOutStart = i0 * dstRate / srcRate;
-            for (long long o = o0; o < o1; o++) {
-                long long t = o - padOutStart;
-                out[(size_t) o] = (t >= 0 && t < segOut) ? tmp[(size_t) t] : 0.0;
+        pool.emplace_back(std::async(std::launch::async, [&, o0, o1]() {
+            long long iStart = std::max(0LL, o0 * srcRate / dstRate - guard);
+            iStart -= iStart % step;
+            const long long end = std::min(inN, o1 * srcRate / dstRate + guard);
+            const long long oStart = iStart * dstRate / srcRate;
+            r8b::CDSPResampler24 rs(srcRate, dstRate, block);
+            std::vector<double> input(block);
+            for (int c = 0; c < channels; c++) {
+                if (c > 0) rs.clear();
+                long long i = iStart;
+                long long o = oStart;
+                while (o < o1) {
+                    int n = (int) std::min<long long>(block, end - i);
+                    if (n == 0) {
+                        // Flush filter latency, just as r8brain's oneshot does.
+                        std::fill(input.begin(), input.end(), 0.0);
+                        n = block;
+                    } else if (useFloat) {
+                        const float *p = srcF + (size_t) i * channels + c;
+                        for (int j = 0; j < n; j++) input[j] = p[(size_t) j * channels];
+                        i += n;
+                    } else {
+                        const short *p = srcS + (size_t) i * channels + c;
+                        constexpr double inv32768 = 1.0 / 32768.0;
+                        for (int j = 0; j < n; j++) input[j] = p[(size_t) j * channels] * inv32768;
+                        i += n;
+                    }
+                    double *data;
+                    const int produced = rs.process(input.data(), n, data);
+                    int j = 0;
+                    if (o < o0) {
+                        long long skip = std::min<long long>(produced, o0 - o);
+                        j = (int) skip;
+                        o += skip;
+                    }
+                    float *dst = dstBase + (size_t) o * channels + c;
+                    int take = (int) std::min<long long>(produced - j, o1 - o);
+                    for (int t = 0; t < take; t++) {
+                        double v = data[j + t];
+                        if (v < -1.0) v = -1.0;
+                        else if (v > 1.0) v = 1.0;
+                        dst[(size_t) t * channels] = (float) v;
+                    }
+                    o += take;
+                }
             }
-        });
+        }));
     }
-    for (auto &t : pool) t.join();
+    for (auto &job : pool) job.get();
     return out;
 }
-
-/* Resample interleaved float (+/-1.0) samples from srcRate to dstRate.
- * `channels` is 1 or 2. Channels resample concurrently; each channel is itself
- * split across the remaining cores. Returns interleaved float at dstRate. */
-inline std::vector<float> ResampleFloat(const std::vector<float> &in, int channels,
-                                        int srcRate, int dstRate) {
-    size_t frames = in.size() / channels;
-    long long expectFrames = (long long) frames * dstRate / srcRate;
-
-    int hw = (int) std::max(1u, std::thread::hardware_concurrency());
-    int perChan = std::max(1, hw / channels);   /* split cores across channels */
-
-    std::vector<std::vector<double>> chOut(channels);
-    std::vector<float> out((size_t) expectFrames * channels);
-
-    /* One thread per channel: deinterleave, resample (itself multi-threaded),
-     * then interleave that channel's output back -- all off the main thread so
-     * the serial interleave overhead is parallelized across channels too. */
-    std::vector<std::thread> pool;
-    for (int c = 0; c < channels; c++) {
-        pool.emplace_back([&, c]() {
-            std::vector<double> chIn(frames);
-            for (size_t i = 0; i < frames; i++) chIn[i] = in[i * channels + c];
-            std::vector<double> o = ResampleChannel(chIn, srcRate, dstRate, perChan);
-            for (long long i = 0; i < expectFrames; i++) {
-                double v = (i < (long long) o.size()) ? o[(size_t) i] : 0.0;
-                if (v >  1.0) v =  1.0;
-                if (v < -1.0) v = -1.0;
-                out[(size_t) (i * channels + c)] = (float) v;
-            }
-        });
-    }
-    for (auto &t : pool) t.join();
-    return out;
-}
+#endif
 
 #endif

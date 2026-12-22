@@ -149,6 +149,36 @@ $d = DiffRMS $o48 $ref48
 $val = if ($d -eq "-inf") { -999 } else { [double]$d }
 Check "44.1k->48k MT resample matches reference <= -50dB (got $d dB)" ($val -le -50)
 
+# The bounded converter reads both sample formats directly. Converting a
+# 16-bit source to float first must not change either channel or the tail.
+$floatInput = "$work\resample-float.wav"
+& $ff -v error -y -i $tone8 -c:a pcm_f32le $floatInput
+$converted = $LASTEXITCODE -eq 0
+foreach ($rate in 48000,22050) {
+    $pcmOut = "$work\resample-short.mp3"
+    $floatOut = "$work\resample-float.mp3"
+    & $exe --quiet -t 4 -V2 --resample $rate $tone8 $pcmOut
+    $ok = $LASTEXITCODE -eq 0
+    & $exe --quiet -t 4 -V2 --resample $rate $floatInput $floatOut
+    Check "short and float resampling match at $rate Hz" ($converted -and $ok -and $LASTEXITCODE -eq 0 -and (Get-FileHash $pcmOut).Hash -eq (Get-FileHash $floatOut).Hash)
+}
+
+# A whole block still needs a flush. In ST the last call has zero new
+# samples; in MT it carries just the overlap. Check the decoded sample count.
+foreach ($rate in 44100,16000) {
+    $frames = if ($rate -eq 44100) { 128 * 1152 } else { 128 * 576 }
+    $src = "$work\exact-block.wav"
+    & $ff -v error -y -f lavfi -i "sine=frequency=811:sample_rate=$rate" -af "atrim=end_sample=$frames" -ac 2 $src
+    foreach ($threads in 1,4) {
+        $out = "$work\exact-block.mp3"
+        $raw = "$work\exact-block.pcm"
+        & $exe --quiet -t $threads -b64 --resample $rate $src $out
+        $ok = $LASTEXITCODE -eq 0
+        & $ff -v error -xerror -y -i $out -f s16le $raw
+        Check "exact block flush at $rate Hz t$threads preserves $frames samples" ($ok -and $LASTEXITCODE -eq 0 -and (Get-Item $raw).Length -eq 4 * $frames)
+    }
+}
+
 # A low bitrate would normally downsample. Forcing MPEG-1 must preserve
 # every PCM sample across worker boundaries, including the gapless tail.
 foreach ($threads in 1,8) {
@@ -526,6 +556,94 @@ foreach ($hz in 8000,22050,44100) {
         Check "$hz Hz $option reports encoded mono and CBR rate" ($log -match "kHz mono.*CBR $kb kbps" -and $actual -eq "1,$($kb*1000)")
     }
 }
+
+# The FLAC decoder skips a frame it cannot decode. Losing audio that way must
+# stop the encode, whichever worker meets the damage. 128 frames of 4608
+# samples split evenly over 8 workers: frame 64 starts worker 4's range and
+# frame 70 is inside it.
+Write-Host "=== Q) Damaged and truncated FLAC input ===" -ForegroundColor Cyan
+$flac = "$work\whole.flac"
+& $ff -v error -y -f lavfi -i "anoisesrc=r=44100:a=0.3:seed=1" -af "atrim=end_sample=589824" -ac 2 -c:a flac -frame_size 4608 $flac
+$whole = [IO.File]::ReadAllBytes($flac)
+$packets = @(& $fp -v error -show_entries packet=pos,size -of csv=p=0 $flac | ForEach-Object { ,[int[]]($_.TrimEnd(',') -split ',') })
+Check "FLAC fixture has 128 frames" ($packets.Count -eq 128)
+# size,pos in ffprobe's field order. The frame header is the first 6+ bytes.
+function FrameByte($n, $what) { if ($what -eq 'header') { $packets[$n][1] + 2 } else { $packets[$n][1] + [int]($packets[$n][0] / 2) } }
+function UnknownLength([byte[]]$b) { $c = $b.Clone(); $c[21] = $c[21] -band 0xF0; 22..25 | ForEach-Object { $c[$_] = 0 }; return ,$c }
+$flacIn = "$work\flac-case.flac"; $flacOut = "$work\flac-case.mp3"
+function RefusesFlac([byte[]]$b, $threads) {
+    [IO.File]::WriteAllBytes($flacIn, $b)
+    [IO.File]::WriteAllText($flacOut, 'keep')
+    $log = (& $exe --quiet -t $threads -V2 $flacIn $flacOut 2>&1 | Out-String)
+    return ($LASTEXITCODE -eq 1 -and $log -match 'FLAC:.*(incomplete|damaged)' -and $log -notmatch 'warning' -and [IO.File]::ReadAllText($flacOut) -eq 'keep')
+}
+function EncodesFlac([byte[]]$b, $threads, $hash) {
+    [IO.File]::WriteAllBytes($flacIn, $b)
+    $log = (& $exe --quiet -t $threads -V2 $flacIn $flacOut 2>&1 | Out-String)
+    return ($LASTEXITCODE -eq 0 -and -not $log.Trim() -and (Get-FileHash $flacOut).Hash -eq $hash)
+}
+$cut = [byte[]]$whole[0..([int]($whole.Length * 0.6))]
+# An ID3v1 tag after the last frame, and stray bytes between two frames, lose no audio.
+$tagged = [byte[]]($whole + [Text.Encoding]::ASCII.GetBytes('TAG'.PadRight(128)))
+$at = $packets[70][1]
+$stray = [byte[]]($whole[0..($at-1)] + (,[byte]0x55 * 40) + $whole[$at..($whole.Length-1)])
+foreach ($threads in 1,8) {
+    & $exe --quiet -t $threads -V2 $flac $flacOut
+    $hash = (Get-FileHash $flacOut).Hash
+    foreach ($n in 64,70) { foreach ($what in 'body','header') {
+        $bad = $whole.Clone(); $i = FrameByte $n $what; $bad[$i] = $bad[$i] -bxor 0x10
+        Check "FLAC frame $n $what damage is refused, t$threads" (RefusesFlac $bad $threads)
+        if ($threads -eq 1) { Check "FLAC frame $n $what damage is refused, unknown length" (RefusesFlac (UnknownLength $bad) 1) }
+    } }
+    Check "truncated FLAC is refused, t$threads" (RefusesFlac $cut $threads)
+    if ($threads -eq 1) { Check "truncated FLAC is refused, unknown length" (RefusesFlac (UnknownLength $cut) 1) }
+    Check "FLAC with a trailing ID3v1 tag encodes in full, t$threads" (EncodesFlac $tagged $threads $hash)
+    Check "FLAC of unknown length with a trailing tag encodes in full, t$threads" (EncodesFlac (UnknownLength $tagged) $threads $hash)
+    Check "FLAC with stray bytes between frames encodes in full, t$threads" (EncodesFlac $stray $threads $hash)
+}
+
+# Cutting or joining FLAC files without re-encoding keeps the old frame numbers,
+# which seeking relies on. Workers must still read the stream in file order.
+$first = $packets[0][1]
+$cutmid = [byte[]]($whole[0..($first-1)] + $whole[$packets[19][1]..($whole.Length-1)])
+# With the old total left in place, the file claims audio it does not hold.
+foreach ($threads in 1,3,8) { Check "cut FLAC with its old length is refused, t$threads" (RefusesFlac $cutmid $threads) }
+0x00,0x07,0xAA,0x00 | ForEach-Object -Begin { $i = 22 } -Process { $cutmid[$i++] = $_ }   # 109 frames, 502272 samples
+$joined = [byte[]]($whole + $whole[$first..($whole.Length-1)])                            # total still says 128 frames
+foreach ($case in @(@('cut',$cutmid,502272),@('joined',$joined,1179648))) {
+    [IO.File]::WriteAllBytes($flacIn, $case[1])
+    & $ff -v error -y -i $flacIn -c:a pcm_s24le "$work\flac-ref.wav"
+    & $ff -v error -y -i $flacIn -f s16le "$work\flac-ref.pcm"
+    Check "$($case[0]) FLAC fixture holds $($case[2]) samples" ((Get-Item "$work\flac-ref.pcm").Length -eq 4 * $case[2])
+    foreach ($threads in 1,3,8) {
+        & $exe --quiet -t $threads -V2 "$work\flac-ref.wav" $flacOut
+        $hash = (Get-FileHash $flacOut).Hash
+        Check "$($case[0]) FLAC matches its WAV decode, t$threads" (EncodesFlac $case[1] $threads $hash)
+    }
+}
+
+Write-Host "`n=== R) AIFF truncation, resampler -t parity, and --decode to stdout ===" -ForegroundColor Cyan
+$aiff16 = "$work\ref16.aiff"; $aiff24 = "$work\ref24.aiff"
+& $ff -v error -y -f lavfi -i "sine=frequency=440:duration=2:sample_rate=44100" -ac 2 -c:a pcm_s16be $aiff16
+& $ff -v error -y -f lavfi -i "sine=frequency=440:duration=2:sample_rate=44100" -ac 2 -c:a pcm_s24be $aiff24
+& $exe --quiet -V2 $aiff16 "$work\aiff16.mp3"
+Check "16-bit AIFF encodes cleanly" ($LASTEXITCODE -eq 0 -and (DecodeErrors "$work\aiff16.mp3") -eq 0)
+& $exe --quiet -V2 $aiff24 "$work\aiff24.mp3"
+Check "24-bit AIFF encodes cleanly" ($LASTEXITCODE -eq 0 -and (DecodeErrors "$work\aiff24.mp3") -eq 0)
+$aiffBytes = [IO.File]::ReadAllBytes($aiff16)
+[IO.File]::WriteAllBytes("$work\trunc.aiff", [byte[]]$aiffBytes[0..($aiffBytes.Length - 1001)])
+[IO.File]::WriteAllText("$work\trunc-aiff.mp3", 'keep')
+$aiffLog = (& $exe --quiet -V2 "$work\trunc.aiff" "$work\trunc-aiff.mp3" 2>&1 | Out-String)
+Check "truncated AIFF is refused before writing" ($LASTEXITCODE -eq 1 -and $aiffLog -match 'truncated or invalid AIFF' -and [IO.File]::ReadAllText("$work\trunc-aiff.mp3") -eq 'keep')
+& $exe --quiet -t 1 -V2 --resample 48 $wavs["complex"] "$work\resamp_t1.mp3"
+& $exe --quiet -t 8 -V2 --resample 48 $wavs["complex"] "$work\resamp_t8.mp3"
+$rdiff = DiffRMS "$work\resamp_t1.mp3" "$work\resamp_t8.mp3"
+Check "44.1k->48k resample -t 1 vs -t 8 matches <= -40dB (got $rdiff dB)" ($rdiff -eq "-inf" -or ([double]$rdiff -le -40.0))
+& $exe --quiet --decode "$work\aiff16.mp3" "$work\dec_file.wav"
+$decFileOk = ($LASTEXITCODE -eq 0)
+cmd /c "`"$exe`" --quiet --decode `"$work\aiff16.mp3`" - > `"$work\dec_stdout.wav`" 2>nul"
+$decPipeOk = ($LASTEXITCODE -eq 0) -and ((Get-FileHash "$work\dec_file.wav").Hash -eq (Get-FileHash "$work\dec_stdout.wav").Hash)
+Check "--decode to stdout matches file output byte-for-byte" ($decFileOk -and $decPipeOk)
 
 Write-Host "`n========================================" -ForegroundColor Cyan
 Write-Host ("RESULT: $pass passed, $fail failed") -ForegroundColor $(if ($fail -eq 0) {"Green"} else {"Red"})

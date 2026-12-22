@@ -113,11 +113,22 @@ ENGINE_BLOCK(__lsse_, "x86-64 (SSE2 fallback)", kSse2)
 
 /* --------------------------- CPU feature probe --------------------------- */
 struct CpuInfo {
-    bool avx2 = false, fma = false, bmi2 = false;
-    bool avx512f = false, avx512bw = false, avx512vl = false;
+    bool sse42 = false, popcnt = false, movbe = false, f16c = false;
+    bool avx2 = false, fma = false, bmi1 = false, bmi2 = false, lzcnt = false, adx = false;
+    bool avx512f = false, avx512dq = false, avx512cd = false, avx512bw = false, avx512vl = false;
+    bool avx512vbmi = false, avx512vbmi2 = false, avx512vnni = false, avx512bitalg = false;
+    bool avx512vpopcntdq = false, avx512bf16 = false;
     unsigned family = 0, model = 0;
     bool isAMD = false;
     char vendor[13] = {0};
+
+    bool hasZnver3Isa() const {
+        return sse42 && popcnt && movbe && f16c && avx2 && fma && bmi1 && bmi2 && lzcnt && adx;
+    }
+    bool hasZnver4Isa() const {
+        return hasZnver3Isa() && avx512f && avx512dq && avx512cd && avx512bw && avx512vl &&
+               avx512vbmi && avx512vbmi2 && avx512vnni && avx512bitalg && avx512vpopcntdq && avx512bf16;
+    }
 };
 
 /* XCR0 = which register state the OS saves/restores (xgetbv leaf 0). Only
@@ -155,6 +166,10 @@ static CpuInfo ProbeCpu() {
     bool osxsave = (r[2] >> 27) & 1;
     bool avx     = (r[2] >> 28) & 1;
     ci.fma       = (r[2] >> 12) & 1;
+    ci.sse42     = (r[2] >> 20) & 1;
+    ci.movbe     = (r[2] >> 22) & 1;
+    ci.popcnt    = (r[2] >> 23) & 1;
+    ci.f16c      = (r[2] >> 29) & 1;
     /* CPUID feature bits say what the CPU has; XCR0 says what register state
      * the OS actually saves. Using AVX/AVX-512 without the matching XCR0 bits
      * faults, so gate each tier on both. */
@@ -164,11 +179,31 @@ static CpuInfo ProbeCpu() {
 
     if (maxLeaf >= 7) {
         cpuidex(r, 7, 0);
-        ci.avx2     = osYMM && ((r[1] >> 5)  & 1);
-        ci.bmi2     =          ((r[1] >> 8)  & 1);
-        ci.avx512f  = osZMM && ((r[1] >> 16) & 1);
-        ci.avx512bw = osZMM && ((r[1] >> 30) & 1);
-        ci.avx512vl = osZMM && ((unsigned) (r[1] >> 31) & 1);
+        int maxSubleaf = r[0];
+        ci.bmi1          =          ((r[1] >> 3)  & 1);
+        ci.avx2          = osYMM && ((r[1] >> 5)  & 1);
+        ci.bmi2          =          ((r[1] >> 8)  & 1);
+        ci.avx512f       = osZMM && ((r[1] >> 16) & 1);
+        ci.avx512dq      = osZMM && ((r[1] >> 17) & 1);
+        ci.adx           =          ((r[1] >> 19) & 1);
+        ci.avx512cd      = osZMM && ((r[1] >> 28) & 1);
+        ci.avx512bw      = osZMM && ((r[1] >> 30) & 1);
+        ci.avx512vl      = osZMM && ((unsigned) (r[1] >> 31) & 1);
+        ci.avx512vbmi    = osZMM && ((r[2] >> 1)  & 1);
+        ci.avx512vbmi2   = osZMM && ((r[2] >> 6)  & 1);
+        ci.avx512vnni    = osZMM && ((r[2] >> 11) & 1);
+        ci.avx512bitalg  = osZMM && ((r[2] >> 12) & 1);
+        ci.avx512vpopcntdq = osZMM && ((r[2] >> 14) & 1);
+        if (maxSubleaf >= 1) {
+            cpuidex(r, 7, 1);
+            ci.avx512bf16 = osZMM && ((r[0] >> 5) & 1);
+        }
+    }
+
+    cpuidex(r, (int) 0x80000000u, 0);
+    if ((unsigned) r[0] >= 0x80000001u) {
+        cpuidex(r, (int) 0x80000001u, 0);
+        ci.lzcnt = (r[2] >> 5) & 1;
     }
     return ci;
 }
@@ -202,17 +237,17 @@ const char *CpuDescription() {
 /* One-time selection. SUPERLAME_ENGINE env var overrides the CPUID probe:
  *   "sse2" | "znver3" | "znver4" | "znver5"  force that engine.
  * Otherwise pick the best the CPU can actually run:
- *   AVX-512 (F+BW+VL) and AMD family >= 0x1A (Zen 5) -> znver5
- *   AVX-512 (F+BW+VL)                                -> znver4  (Zen 4/5)
- *   AVX2 + FMA + BMI2                                -> znver3  (Zen 1/2/3, etc.)
- *   otherwise                                        -> sse2
- * Choosing znver4 for an unidentified AVX-512 CPU is deliberately conservative:
- * it runs correctly on Zen 5 too; we only pick the znver5 build when positively
- * identified. NOTE: znver4/5 are built but UNVERIFIED (no Zen4/5 host here). */
+ *   full Zen 4 AVX-512 ISA and AMD family >= 0x1A (Zen 5) -> znver5
+ *   full Zen 4 AVX-512 ISA                                -> znver4
+ *   full Zen 3 AVX2/FMA/BMI/ADX ISA                       -> znver3
+ *   otherwise                                             -> sse2
+ * Gating on the full ISA emitted by -march=znver3/znver4 prevents SIGILL on
+ * older Intel AVX2 (e.g. Haswell without ADX) or AVX-512 (e.g. Skylake-X
+ * without VBMI2/BF16) CPUs. NOTE: znver4/5 are built but UNVERIFIED here. */
 static const LameEngine &Choose() {
     CpuInfo ci = ProbeCpu();
-    bool avx512 = ci.avx512f && ci.avx512bw && ci.avx512vl;
-    bool avx2ok = ci.avx2 && ci.fma && ci.bmi2;
+    bool zv4ok  = ci.hasZnver4Isa();
+    bool zv3ok  = ci.hasZnver3Isa();
 
     const char *force = getenv("SUPERLAME_ENGINE");
     if (force) {
@@ -222,22 +257,30 @@ static const LameEngine &Choose() {
         const LameEngine *want = nullptr;
         bool runnable = true;
         if      (strcmp(force, "sse2")   == 0) { want = &kSse2; }
-        else if (strcmp(force, "znver3") == 0) { want = &kZnver3; runnable = avx2ok; }
-        else if (strcmp(force, "znver4") == 0) { want = &kZnver4; runnable = avx512; }
-        else if (strcmp(force, "znver5") == 0) { want = &kZnver5; runnable = avx512; }
+        else if (strcmp(force, "znver3") == 0) { want = &kZnver3; runnable = zv3ok; }
+        else if (strcmp(force, "znver4") == 0) { want = &kZnver4; runnable = zv4ok; }
+        else if (strcmp(force, "znver5") == 0) { want = &kZnver5; runnable = zv4ok && ci.isAMD && ci.family >= 0x1A; }
         if (want && runnable) return *want;
         if (want && !runnable)
             fprintf(stderr, "warning: SUPERLAME_ENGINE=%s needs CPU features this "
                     "machine lacks; using auto-selected engine instead.\n", force);
     }
 
-    if (avx512 && ci.isAMD && ci.family >= 0x1A) return kZnver5;
-    if (avx512)                                  return kZnver4;
-    if (avx2ok)                                  return kZnver3;
+    if (zv4ok && ci.isAMD && ci.family >= 0x1A) return kZnver5;
+    if (zv4ok)                                  return kZnver4;
+    if (zv3ok)                                  return kZnver3;
     return kSse2;
 }
 
 const LameEngine &SelectLameEngine() {
     static const LameEngine &chosen = Choose();
     return chosen;
+}
+
+bool CpuSupportsAvx2Fma() {
+    static const bool supported = []() {
+        CpuInfo ci = ProbeCpu();
+        return ci.avx2 && ci.fma;
+    }();
+    return supported;
 }
